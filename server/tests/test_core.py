@@ -519,3 +519,33 @@ async def test_audio_engine_retries_transient_failure_and_recovers_from_stall(tm
     _, done = stalled_deck.read_frame_nowait()
     assert done is True
     assert stalled_deck.failed is True
+
+
+def test_room_expires_after_one_hour_without_music():
+    from types import SimpleNamespace
+    from app.rooms import ROOM_IDLE_TTL_SEC, ROOM_NO_MUSIC_TTL_SEC, PartyRoom
+
+    room = PartyRoom(code="IDLE", host_name="Host")
+    t0 = room.created_at
+
+    # With 0 sockets, still expires after 45 min idle
+    assert room.is_idle_expired(t0 + ROOM_IDLE_TTL_SEC - 1) is False
+    assert room.is_idle_expired(t0 + ROOM_IDLE_TTL_SEC + 1) is True
+
+    # With a connected socket, stays open past 45 min, but expires after 1 hour of no music
+    room._sockets[object()] = object()  # type: ignore[assignment]
+    assert room.is_idle_expired(t0 + ROOM_IDLE_TTL_SEC + 60) is False
+    assert room.is_idle_expired(t0 + ROOM_NO_MUSIC_TTL_SEC - 1) is False
+    assert room.is_idle_expired(t0 + ROOM_NO_MUSIC_TTL_SEC + 1) is True
+
+    # While music is playing, it never expires and refreshes last_playback_at
+    room.engine._active = SimpleNamespace(item=None, position_sec=10.0, duration_sec=200.0)  # type: ignore[assignment]
+    room.engine.paused = False
+    t_play = t0 + ROOM_NO_MUSIC_TTL_SEC + 300
+    assert room.is_idle_expired(t_play) is False
+    assert room.last_playback_at == t_play
+
+    # Once paused, expires 1 hour after playback stopped
+    room.engine.paused = True
+    assert room.is_idle_expired(t_play + ROOM_NO_MUSIC_TTL_SEC - 1) is False
+    assert room.is_idle_expired(t_play + ROOM_NO_MUSIC_TTL_SEC + 1) is True

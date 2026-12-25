@@ -23,6 +23,7 @@ ROOM_CODE_RE = re.compile(r"^[A-Z0-9]{4,6}$")
 MAX_ROOMS = 20
 MAX_QUEUE_SIZE = 100
 ROOM_IDLE_TTL_SEC = 45 * 60  # 45 minutes with 0 sockets & 0 audio listeners
+ROOM_NO_MUSIC_TTL_SEC = 60 * 60  # 1 hour with no music playing (even if tabs/TV stay open)
 HOST_OFFLINE_CLAIM_SEC = 60.0
 
 
@@ -97,6 +98,7 @@ class PartyRoom:
         self.code = code.upper()
         self.created_at = time.time()
         self.last_activity = self.created_at
+        self.last_playback_at = self.created_at
         self.host_offline_claim_sec = host_offline_claim_sec
 
         self.queue: list[QueueItem] = []
@@ -155,8 +157,16 @@ class PartyRoom:
     def touch(self) -> None:
         self.last_activity = time.time()
 
+    def _is_music_active(self) -> bool:
+        return self.engine.status().state in ("playing", "loading")
+
     def is_idle_expired(self, now: float | None = None) -> bool:
         now = now or time.time()
+        if self._is_music_active():
+            self.last_playback_at = now
+            return False
+        if (now - self.last_playback_at) > ROOM_NO_MUSIC_TTL_SEC:
+            return True
         if self._sockets or self._viewer_sockets or self.engine.broadcaster.listener_count > 0:
             return False
         return (now - self.last_activity) > ROOM_IDLE_TTL_SEC
@@ -184,10 +194,15 @@ class PartyRoom:
     async def stop(self) -> None:
         if self._fallback_prep_task and not self._fallback_prep_task.done():
             self._fallback_prep_task.cancel()
-        for cs in list(self._sockets.values()) + list(self._viewer_sockets.values()):
-            cs.close()
+        sockets = list(self._sockets.values()) + list(self._viewer_sockets.values())
         self._sockets.clear()
         self._viewer_sockets.clear()
+        for cs in sockets:
+            cs.close()
+            try:
+                await asyncio.wait_for(cs.ws.close(code=4404, reason="Room closed"), timeout=1.0)
+            except Exception:
+                pass
         await self.engine.stop()
 
     def _peek_next(self) -> QueueItem | None:
@@ -337,6 +352,7 @@ class PartyRoom:
         self.schedule_broadcast()
 
     def _on_track_finished(self, item: QueueItem) -> None:
+        self.last_playback_at = time.time()
         self.history.appendleft(item)
 
     def stream_endpoints(self) -> dict[str, str]:
@@ -434,6 +450,8 @@ class PartyRoom:
 
     def schedule_broadcast(self) -> None:
         """Non-blocking fan-out: copies serialized state into each client's 1-slot buffer."""
+        if self._is_music_active():
+            self.last_playback_at = time.time()
         if not self._sockets and not self._viewer_sockets:
             return
         state = self.to_state()
@@ -445,6 +463,8 @@ class PartyRoom:
         Once-a-second playback update: only the position, unless anything else changed.
         Comparing the whole state also catches time-based fields such as `can_claim_host`.
         """
+        if self._is_music_active():
+            self.last_playback_at = time.time()
         clients = self._clients()
         if not clients:
             return
