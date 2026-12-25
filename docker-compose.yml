@@ -1,0 +1,61 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  app:
+    image: dj-site-app:latest
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+      labels:
+        app: dj-site
+    container_name: dj-site-app
+    labels:
+      # Built by deploy.sh, not published anywhere, so there is nothing to auto-update
+      com.centurylinklabs.watchtower.enable: "false"
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - ENABLE_MEDIAMTX=${ENABLE_MEDIAMTX:-true}
+      - POT_PROVIDER_URL=http://bgutil-provider:4416
+      - MEDIAMTX_RTSP_URL=rtsp://mediamtx:8554
+      - MEDIAMTX_HLS_URL=http://mediamtx:8888
+      - MEDIAMTX_WEBRTC_URL=http://mediamtx:8889
+      - AUDIO_CACHE_DIR=/data/cache
+      - DATA_DIR=/data
+    volumes:
+      - dj_data:/data
+    depends_on:
+      - bgutil-provider
+      - mediamtx
+
+  mediamtx:
+    image: bluenviron/mediamtx:1.23.0
+    container_name: dj-site-mediamtx
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "${WEBRTC_UDP_PORT:-8189}:8189/udp"
+      - "${WEBRTC_TCP_PORT:-8189}:8189/tcp"
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    environment:
+      - MTX_WEBRTCADDITIONALHOSTS=${PUBLIC_HOST:-}
+
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    container_name: dj-site-bgutil
+    restart: unless-stopped
+    logging: *default-logging
+    init: true
+
+volumes:
+  dj_data:

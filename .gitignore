@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+server/.venv/
+.pytest_cache/
+*.egg-info/
+
+# Node / Web
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Local env & runtime data
+.env
+deploy.env
+data/
+server/data/
+*.mp3
+*.pcm
+*.m4a
+*.opus

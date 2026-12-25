@@ -1,0 +1,88 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg: #070709;
+    --surf: #111115;
+    --surf-2: #19191f;
+    --surf-hover: #22222a;
+    --line: rgba(255, 255, 255, 0.085);
+    --line-strong: rgba(255, 255, 255, 0.15);
+    --fg: #f5f5f7;
+    --dim: #92929e;
+
+    /* Adaptive defaults (overridden smoothly by useArtworkTheme) */
+    --acc: #f4f4f6;
+    --acc-fg: #070709;
+    --acc-soft: rgba(255, 255, 255, 0.12);
+    --acc-border: rgba(255, 255, 255, 0.3);
+    --glow-1: rgba(210, 215, 230, 0.18);
+    --glow-2: rgba(120, 125, 145, 0.14);
+    --surf-tint: rgba(255, 255, 255, 0.045);
+  }
+
+  html,
+  body {
+    background-color: #060608;
+    color: #f5f5f7;
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.theme-transition {
+  transition:
+    background-color 650ms ease,
+    border-color 650ms ease,
+    color 550ms ease,
+    box-shadow 700ms ease;
+}
+
+/* Sleek YT Music / Spotify style range slider inheriting --acc */
+input[type="range"].dj-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].dj-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+input[type="range"].dj-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--acc);
+  margin-top: -5px;
+  box-shadow: 0 0 10px var(--glow-1);
+  transition: transform 150ms ease, background-color 600ms ease;
+}
+
+input[type="range"].dj-range:active::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+input[type="range"].dj-range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+input[type="range"].dj-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--acc);
+  box-shadow: 0 0 10px var(--glow-1);
+}

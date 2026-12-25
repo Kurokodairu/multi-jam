@@ -1,0 +1,30 @@
+logLevel: info
+logDestinations: [stdout]
+
+rtsp: yes
+rtspAddress: :8554
+rtspTransports: [tcp, udp]
+
+rtmp: no
+srt: no
+
+# WebRTC / WHEP (Opus, <0.5s latency for laptops & Android)
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigins: ["*"]
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
+
+# LL-HLS (AAC, native locked-screen playback on iPhone Safari / PWA)
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigins: ["*"]
+hlsVariant: lowLatency
+# Keep playlists warm so the first listener never gets placeholder (gap) segments
+hlsAlwaysRemux: yes
+hlsSegmentCount: 7
+hlsSegmentDuration: 1s
+hlsPartDuration: 200ms
+
+paths:
+  all_others:

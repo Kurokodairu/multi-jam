@@ -1,0 +1,523 @@
+import { useEffect, useRef, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
+import { Disc3, Headphones, Loader2, Minimize2, Volume2 } from "lucide-react";
+import type { RoomMessage, RoomState, Track } from "../types";
+import { api, formatTime } from "../lib/api";
+import { ActiveTransport, PartyAudioReceiver } from "../lib/audioPlayer";
+import { paletteToStyle, useArtworkTheme } from "../lib/artworkTheme";
+import { PositionStore, usePosition, usePositionStore } from "../lib/position";
+
+interface Props {
+  roomCode: string;
+  initialRoom?: RoomState | null;
+  onExit: () => void;
+}
+
+function sourceDotColor(source: Track["source"]): string {
+  if (source === "spotify") return "#1ed760";
+  if (source === "soundcloud") return "#ff5500";
+  return "#ff3333";
+}
+
+function sourceName(source: Track["source"]): string {
+  if (source === "spotify") return "Spotify";
+  if (source === "soundcloud") return "SoundCloud";
+  return "YT Music";
+}
+
+/** Re-renders on every playback tick so the rest of the TV view doesn't have to. */
+function TvProgress({ position, durationSec }: { position: PositionStore; durationSec: number }) {
+  const positionSec = usePosition(position) || 0;
+  const shown = durationSec > 0 ? Math.min(durationSec, positionSec) : positionSec;
+  const remaining = Math.max(0, durationSec - shown);
+  const pct = durationSec > 0 ? (shown / durationSec) * 100 : 0;
+  return (
+    <div className="space-y-2">
+      <div className="h-1.5 w-full rounded-full bg-white/18 overflow-hidden">
+        <div
+          className="h-full rounded-full transition-all duration-500 ease-linear"
+          style={{
+            width: `${pct}%`,
+            backgroundColor: "var(--acc)",
+          }}
+        />
+      </div>
+      <div className="flex justify-between font-mono tabular-nums text-xs sm:text-sm text-white/55">
+        <span>{formatTime(shown)}</span>
+        <span>{durationSec > 0 ? `-${formatTime(remaining)}` : "--:--"}</span>
+      </div>
+    </div>
+  );
+}
+
+export function TvView({ roomCode, initialRoom, onExit }: Props) {
+  const [room, setRoom] = useState<RoomState | null>(initialRoom || null);
+  const position = usePositionStore(initialRoom?.playback.position_sec);
+  const showRoom = (next: RoomState) => {
+    position.set(next.playback.position_sec);
+    setRoom(next);
+  };
+  const [error, setError] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const receiverRef = useRef<PartyAudioReceiver | null>(null);
+  const [listening, setListening] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [transport, setTransport] = useState<ActiveTransport>("off");
+  const listeningRef = useRef(false);
+  const roomRef = useRef<RoomState | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const upNextScrollRef = useRef<HTMLDivElement | null>(null);
+  listeningRef.current = listening;
+  roomRef.current = room;
+
+  const current = room?.playback.current_item || null;
+  const palette = useArtworkTheme(current?.track.artwork_url);
+  const queueSignature = room ? room.queue.map((q) => q.queue_item_id).join(",") : "";
+
+  // Auto-scroll Up Next on TV: hold at top 10s -> smoothly scroll down -> pause -> smooth return to top -> repeat
+  useEffect(() => {
+    const el = upNextScrollRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+
+    let cancelled = false;
+    let rafId = 0;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const wait = (ms: number, fn: () => void) => {
+      if (cancelled) return;
+      timerId = setTimeout(() => {
+        if (!cancelled) fn();
+      }, ms);
+    };
+
+    const animateScroll = (target: number, pxPerSec: number, onDone: () => void) => {
+      const start = el.scrollTop;
+      const dist = target - start;
+      if (Math.abs(dist) < 2) {
+        el.scrollTop = target;
+        onDone();
+        return;
+      }
+      const durationMs = Math.max(600, (Math.abs(dist) / pxPerSec) * 1000);
+      const t0 = performance.now();
+
+      const step = (now: number) => {
+        if (cancelled) return;
+        const p = Math.min(1, (now - t0) / durationMs);
+        // Smooth ease-in-out cubic for gentle TV readability
+        const eased = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+        el.scrollTop = start + dist * eased;
+        if (p < 1) {
+          rafId = requestAnimationFrame(step);
+        } else {
+          onDone();
+        }
+      };
+      rafId = requestAnimationFrame(step);
+    };
+
+    const runCycle = () => {
+      if (cancelled) return;
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      if (maxScroll <= 4) {
+        // Nothing overflows yet; check again in a few seconds in case viewport resized
+        wait(4000, runCycle);
+        return;
+      }
+      // 1. Hold at top for 10 seconds
+      wait(10000, () => {
+        const curMax = el.scrollHeight - el.clientHeight;
+        if (curMax <= 4) {
+          runCycle();
+          return;
+        }
+        // 2. Smoothly scroll down at ~28 px/sec
+        animateScroll(curMax, 28, () => {
+          // 3. Brief 3s hold at bottom so last tracks are readable
+          wait(3000, () => {
+            // 4. Smoothly glide back to top, then hold 10s again
+            animateScroll(0, 140, runCycle);
+          });
+        });
+      });
+    };
+
+    runCycle();
+
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [queueSignature]);
+
+  useEffect(() => {
+    api
+      .getRoom(roomCode)
+      .then(showRoom)
+      .catch((err) => setError(err instanceof Error ? err.message : "Room not found"));
+
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/${roomCode}?viewer=1&ticks=1`);
+      ws.onopen = () => {
+        pingTimer = setInterval(() => {
+          if (ws?.readyState === WebSocket.OPEN) ws.send("ping");
+        }, 20000);
+      };
+      ws.onmessage = (ev) => {
+        if (ev.data === "pong") return;
+        try {
+          const msg = JSON.parse(ev.data) as RoomMessage;
+          if ("type" in msg) position.set(msg.position_sec);
+          else showRoom(msg);
+          setError(null);
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = (ev) => {
+        if (pingTimer) clearInterval(pingTimer);
+        if (closed) return;
+        if (ev.code === 4404) {
+          setError("This party room has ended.");
+          return;
+        }
+        retryTimer = setTimeout(connect, 2500);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (pingTimer) clearInterval(pingTimer);
+      ws?.close();
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      receiverRef.current?.disconnect();
+    };
+  }, [roomCode]);
+
+  const scheduleTvReconnect = () => {
+    if (!listeningRef.current || !roomRef.current) return;
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = setTimeout(async () => {
+      if (!listeningRef.current || !roomRef.current || !receiverRef.current) return;
+      try {
+        const mode = await receiverRef.current.connect(roomRef.current.stream_endpoints, "auto");
+        setTransport(mode);
+      } catch {
+        if (listeningRef.current) scheduleTvReconnect();
+      }
+    }, 2500);
+  };
+
+  const toggleTvAudio = async () => {
+    if (!room || !audioRef.current) return;
+    if (!receiverRef.current) {
+      receiverRef.current = new PartyAudioReceiver(audioRef.current, scheduleTvReconnect);
+    }
+    if (listening) {
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      await receiverRef.current.disconnect();
+      setListening(false);
+      setTransport("off");
+      return;
+    }
+    setConnecting(true);
+    try {
+      const mode = await receiverRef.current.connect(room.stream_endpoints, "auto");
+      setTransport(mode);
+      setListening(true);
+    } catch {
+      setListening(false);
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  if (error) {
+    return (
+      <div className="min-h-screen bg-[#060608] flex flex-col items-center justify-center gap-4 p-8 text-center">
+        <p className="text-xl text-rose-400 font-semibold">{error}</p>
+        <button
+          onClick={onExit}
+          className="rounded-xl border border-white/15 bg-[#111115] hover:bg-[#19191f] px-5 py-2.5 text-sm font-semibold text-white"
+        >
+          Back to Party App
+        </button>
+      </div>
+    );
+  }
+
+  if (!room) {
+    return (
+      <div className="min-h-screen bg-[#060608] flex items-center justify-center gap-3 text-zinc-400">
+        <Loader2 className="h-5 w-5 animate-spin" /> Connecting TV Stage...
+      </div>
+    );
+  }
+
+  const joinUrl = `${window.location.origin}/?room=${room.room_code}`;
+  const onlineCount = room.members.filter((m) => m.online).length;
+  const upNext = room.queue;
+
+  return (
+    <div
+      style={paletteToStyle(palette)}
+      className="relative min-h-screen w-full overflow-hidden bg-[#060608] text-[#f5f5f7] flex flex-col justify-between p-6 sm:p-10 lg:p-14"
+    >
+      <audio ref={audioRef} playsInline className="hidden" />
+
+      {/* Layered ambient artwork glow */}
+      {current?.track.artwork_url && (
+        <div
+          className="pointer-events-none absolute -inset-24 bg-cover bg-center opacity-70 scale-110 transition-all duration-1000"
+          style={{
+            backgroundImage: `url(${current.track.artwork_url})`,
+            filter: "blur(76px) saturate(1.55) brightness(0.40)",
+          }}
+        />
+      )}
+      <div
+        className="pointer-events-none absolute inset-0 transition-all duration-1000"
+        style={{
+          background:
+            "radial-gradient(circle at 20% 26%, var(--glow-1) 0%, transparent 56%), radial-gradient(circle at 82% 78%, var(--glow-2) 0%, transparent 54%), linear-gradient(180deg, rgba(6,6,8,0.30) 0%, rgba(6,6,8,0.66) 60%, rgba(6,6,8,0.92) 100%)",
+        }}
+      />
+
+      {/* Minimal Top Strip */}
+      <div className="relative z-10 flex items-center justify-between gap-4">
+        <div className="inline-flex items-center gap-2.5 text-xs font-bold uppercase tracking-[0.14em]">
+          <span
+            className="h-2 w-2 rounded-full theme-transition"
+            style={{
+              backgroundColor: "var(--acc)",
+              boxShadow: "0 0 12px var(--acc)",
+            }}
+          />
+          {room.playback.is_crossfading ? (
+            <span className="animate-pulse" style={{ color: "var(--acc)" }}>
+              Crossfading
+            </span>
+          ) : room.playback.state === "playing" ? (
+            <span>Live</span>
+          ) : room.playback.state === "loading" ? (
+            <span className="text-white/70">Loading</span>
+          ) : (
+            <span className="text-white/60">Paused</span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3">
+          <span className="font-mono tabular-nums text-xs tracking-wider text-white/60 uppercase">
+            {onlineCount} in room
+          </span>
+          <button
+            onClick={toggleTvAudio}
+            disabled={connecting}
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold backdrop-blur-md transition opacity-75 hover:opacity-100"
+            style={
+              listening
+                ? {
+                    backgroundColor: "var(--acc-soft)",
+                    borderColor: "var(--acc-border)",
+                    color: "var(--acc)",
+                  }
+                : {
+                    backgroundColor: "rgba(255,255,255,0.06)",
+                    borderColor: "rgba(255,255,255,0.12)",
+                    color: "#f5f5f7",
+                  }
+            }
+          >
+            {connecting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : listening ? (
+              <Volume2 className="h-3.5 w-3.5" />
+            ) : (
+              <Headphones className="h-3.5 w-3.5" />
+            )}
+            {listening ? `Audio (${transport.toUpperCase()})` : "TV Audio"}
+          </button>
+          <button
+            onClick={onExit}
+            title="Exit TV Stage"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/6 hover:bg-white/14 px-2.5 py-1.5 text-xs font-semibold text-white/80 backdrop-blur-md transition opacity-70 hover:opacity-100"
+          >
+            <Minimize2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Exit</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Centered Now Playing Hero */}
+      <div className="relative z-10 my-auto py-8 max-w-5xl w-full mx-auto flex flex-col gap-8">
+        {current ? (
+          <>
+            <div className="flex flex-col sm:flex-row items-center sm:items-center gap-7 sm:gap-10">
+              {current.track.artwork_url ? (
+                <div
+                  className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
+                  style={{
+                    boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
+                  }}
+                >
+                  <img
+                    src={current.track.artwork_url}
+                    alt=""
+                    className="h-full w-full object-cover"
+                  />
+                </div>
+              ) : (
+                <div className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                  <Disc3 className="h-20 w-20 text-white/25" />
+                </div>
+              )}
+
+              <div className="min-w-0 flex-1 text-center sm:text-left">
+                <h1 className="text-3xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
+                  {current.track.title}
+                </h1>
+                <p className="text-lg sm:text-2xl lg:text-3xl text-white/70 mt-2.5 truncate">
+                  {current.track.artist}
+                </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 text-sm text-white/60">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: sourceDotColor(current.track.source) }}
+                    />
+                    {sourceName(current.track.source)}
+                  </span>
+                  <span className="opacity-50">•</span>
+                  <span>
+                    by <strong className="text-white font-semibold">{current.added_by}</strong>
+                  </span>
+                  {current.is_fallback && (
+                    <>
+                      <span className="opacity-50">•</span>
+                      <span
+                        className="rounded px-2 py-0.5 text-xs font-semibold"
+                        style={{
+                          backgroundColor: "var(--acc-soft)",
+                          color: "var(--acc)",
+                        }}
+                      >
+                        Auto-DJ
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <TvProgress position={position} durationSec={room.playback.duration_sec || 0} />
+          </>
+        ) : (
+          <div className="py-12 text-center sm:text-left space-y-2">
+            <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight text-white/90">
+              Waiting for music
+            </h1>
+            <p className="text-base sm:text-lg text-white/55">
+              Scan the code below to add tracks from Spotify, YouTube Music, or SoundCloud.
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Single Clean Bottom Strip: Auto-scrolling Up Next + Compact QR */}
+      <div className="relative z-10 max-w-5xl w-full mx-auto flex items-end justify-between gap-6 pt-5 border-t border-white/10">
+        <div className="min-w-0 flex-1 space-y-2.5">
+          <div className="flex items-center gap-2.5 text-[11px] font-bold uppercase tracking-[0.14em] text-white/50">
+            <span>Up Next</span>
+            {room.queue.length > 0 && (
+              <span className="font-mono tabular-nums text-white/35">
+                {room.queue.length} in queue
+              </span>
+            )}
+          </div>
+
+          {upNext.length > 0 ? (
+            <div
+              ref={upNextScrollRef}
+              className="max-h-[152px] overflow-y-hidden pr-1"
+              style={{
+                maskImage:
+                  upNext.length > 6
+                    ? "linear-gradient(to bottom, black 0%, black 80%, transparent 100%)"
+                    : undefined,
+                WebkitMaskImage:
+                  upNext.length > 6
+                    ? "linear-gradient(to bottom, black 0%, black 80%, transparent 100%)"
+                    : undefined,
+              }}
+            >
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5 pb-4">
+                {upNext.map((item, idx) => (
+                  <div key={item.queue_item_id} className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-5 shrink-0 font-mono tabular-nums text-xs font-semibold text-white/35">
+                      {String(idx + 1).padStart(2, "0")}
+                    </span>
+                    {item.track.artwork_url ? (
+                      <img
+                        src={item.track.artwork_url}
+                        alt=""
+                        className="h-10 w-10 rounded-md object-cover shrink-0 border border-white/12"
+                      />
+                    ) : (
+                      <div className="h-10 w-10 rounded-md bg-white/8 shrink-0 border border-white/10" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-semibold text-white/95">
+                        {item.track.title}
+                      </div>
+                      <div className="truncate text-xs text-white/55">
+                        {item.track.artist} • {item.added_by}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : room.fallback?.next_track ? (
+            <div className="flex items-center gap-3 min-w-0">
+              {room.fallback.next_track.artwork_url ? (
+                <img
+                  src={room.fallback.next_track.artwork_url}
+                  alt=""
+                  className="h-10 w-10 rounded-md object-cover shrink-0 border border-white/12"
+                />
+              ) : (
+                <div className="h-10 w-10 rounded-md bg-white/8 shrink-0 border border-white/10" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm sm:text-base font-semibold text-white/95">
+                  {room.fallback.next_track.title}
+                </div>
+                <div className="truncate text-xs sm:text-sm text-white/55">
+                  {room.fallback.next_track.artist} • Auto-DJ ({room.fallback.name})
+                </div>
+              </div>
+            </div>
+          ) : (
+            <p className="text-sm text-white/45">Queue empty — scan to add the next track</p>
+          )}
+        </div>
+
+        <div className="shrink-0 rounded-xl bg-white text-[#070709] p-2.5 flex flex-col items-center gap-1 shadow-2xl">
+          <QRCodeSVG value={joinUrl} size={96} level="M" />
+          <div className="font-mono text-sm font-black tracking-[0.2em]">{room.room_code}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
