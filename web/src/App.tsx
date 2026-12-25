@@ -615,7 +615,7 @@ export function App() {
               <input
                 value={nickname}
                 onChange={(e) => setNickname(e.target.value)}
-                placeholder="e.g. Alex"
+                placeholder="Enter name"
                 maxLength={40}
                 className="w-full rounded-lg border border-white/12 bg-[#070709] px-3 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
               />
