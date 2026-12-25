@@ -1,4 +1,5 @@
 import type {
+  LyricsResponse,
   PlaylistDetail,
   PlaylistSummary,
   ResolveResult,
@@ -219,6 +220,17 @@ export const api = {
     return jsonFetch<PlaylistDetail>(
       `/api/playlists/${encodeURIComponent(source)}/${encodeURIComponent(playlistId)}`
     );
+  },
+
+  getLyrics(
+    params: { title: string; artist?: string; duration?: number; videoId?: string | null },
+    signal?: AbortSignal
+  ) {
+    const q = new URLSearchParams({ title: params.title });
+    if (params.artist) q.set("artist", params.artist);
+    if (params.duration && params.duration > 0) q.set("duration", String(Math.round(params.duration)));
+    if (params.videoId) q.set("video_id", params.videoId);
+    return jsonFetch<LyricsResponse>(`/api/lyrics?${q.toString()}`, { signal });
   },
 };
 

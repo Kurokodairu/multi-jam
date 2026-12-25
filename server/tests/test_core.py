@@ -549,3 +549,40 @@ def test_room_expires_after_one_hour_without_music():
     room.engine.paused = True
     assert room.is_idle_expired(t_play + ROOM_NO_MUSIC_TTL_SEC - 1) is False
     assert room.is_idle_expired(t_play + ROOM_NO_MUSIC_TTL_SEC + 1) is True
+
+
+def test_lyrics_ttml_and_lrc_parsers():
+    from app.providers.lyrics import parse_lrc, parse_ttml
+
+    ttml = """
+    <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+      <body dur="3:20.000">
+        <div>
+          <p begin="0:27.440" end="0:29.005">
+            <span begin="0:27.440" end="0:27.594">I</span> <span begin="0:27.594" end="0:28.000">been</span>
+            <span ttm:role="x-roman">ignored</span>
+          </p>
+        </div>
+      </body>
+    </tt>
+    """
+    res = parse_ttml(ttml, duration_sec=200)
+    assert res is not None
+    assert res.found is True
+    assert res.sync_type == "word"
+    assert len(res.lines) == 1
+    assert res.lines[0].text == "I been"
+    assert len(res.lines[0].words) == 2
+    assert res.lines[0].words[0].text == "I "
+    assert res.lines[0].words[0].start_ms == 27440
+    assert res.lines[0].words[1].text == "been"
+
+    # Rejects wildly mismatched duration
+    assert parse_ttml(ttml, duration_sec=60) is None
+
+    lrc = "[00:10.50][01:10.50] Chorus line\n[00:15.00] Next line\n"
+    lrc_res = parse_lrc(lrc)
+    assert lrc_res is not None
+    assert lrc_res.sync_type == "line"
+    assert [ln.start_ms for ln in lrc_res.lines] == [10500, 15000, 70500]
+    assert lrc_res.lines[0].end_ms == 15000

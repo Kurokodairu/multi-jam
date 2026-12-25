@@ -111,3 +111,24 @@ class RoomSessionResponse(BaseModel):
     room: RoomState
     member_id: str
     member_token: str
+
+
+class LyricWord(BaseModel):
+    text: str
+    start_ms: int
+    end_ms: int
+
+
+class LyricLine(BaseModel):
+    text: str
+    start_ms: int
+    end_ms: int | None = None
+    words: list[LyricWord] = Field(default_factory=list)
+
+
+class LyricsResponse(BaseModel):
+    found: bool = False
+    instrumental: bool = False
+    sync_type: Literal["word", "line", "plain", "none"] = "none"
+    source: str | None = None
+    lines: list[LyricLine] = Field(default_factory=list)

@@ -123,3 +123,24 @@ export interface SpotifyMe {
     spotify_user_id?: string;
   } | null;
 }
+
+export interface LyricWord {
+  text: string;
+  start_ms: number;
+  end_ms: number;
+}
+
+export interface LyricLine {
+  text: string;
+  start_ms: number;
+  end_ms?: number | null;
+  words: LyricWord[];
+}
+
+export interface LyricsResponse {
+  found: boolean;
+  instrumental: boolean;
+  sync_type: "word" | "line" | "plain" | "none";
+  source?: string | null;
+  lines: LyricLine[];
+}

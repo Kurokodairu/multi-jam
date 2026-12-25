@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { Disc3, Headphones, Loader2, Minimize2, Volume2 } from "lucide-react";
-import type { RoomMessage, RoomState, Track } from "../types";
+import { Disc3, Headphones, Loader2, Mic2, Minimize2, Volume2 } from "lucide-react";
+import type { LyricsResponse, RoomMessage, RoomState, Track } from "../types";
 import { api, formatTime } from "../lib/api";
 import { ActiveTransport, PartyAudioReceiver } from "../lib/audioPlayer";
 import { paletteToStyle, useArtworkTheme } from "../lib/artworkTheme";
 import { PositionStore, usePosition, usePositionStore } from "../lib/position";
+import { TvLyrics } from "./TvLyrics";
 
 interface Props {
   roomCode: string;
@@ -63,6 +64,8 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const [listening, setListening] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [transport, setTransport] = useState<ActiveTransport>("off");
+  const [showLyrics, setShowLyrics] = useState(true);
+  const [lyrics, setLyrics] = useState<LyricsResponse | null>(null);
   const listeningRef = useRef(false);
   const roomRef = useRef<RoomState | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -73,6 +76,38 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const current = room?.playback.current_item || null;
   const palette = useArtworkTheme(current?.track.artwork_url);
   const queueSignature = room ? room.queue.map((q) => q.queue_item_id).join(",") : "";
+  const currentTrackKey = current
+    ? `${current.queue_item_id}:${current.track.playback_id || current.track.id}`
+    : "";
+
+  // Fetch synced lyrics whenever the active track changes
+  useEffect(() => {
+    if (!current) {
+      setLyrics(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    setLyrics(null);
+    const videoId =
+      current.track.playback_source === "ytmusic" ? current.track.playback_id : null;
+    api
+      .getLyrics(
+        {
+          title: current.track.title,
+          artist: current.track.artist,
+          duration: room?.playback.duration_sec || current.track.duration_sec || 0,
+          videoId,
+        },
+        ctrl.signal
+      )
+      .then((res) => {
+        if (!ctrl.signal.aborted) setLyrics(res);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setLyrics(null);
+      });
+    return () => ctrl.abort();
+  }, [currentTrackKey]);
 
   // Auto-scroll Up Next on TV: hold at top 10s -> smoothly scroll down -> pause -> smooth return to top -> repeat
   useEffect(() => {
@@ -322,6 +357,27 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
             {onlineCount} in room
           </span>
           <button
+            onClick={() => setShowLyrics((v) => !v)}
+            title="Toggle Live Lyrics"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold backdrop-blur-md transition opacity-75 hover:opacity-100"
+            style={
+              showLyrics
+                ? {
+                    backgroundColor: "var(--acc-soft)",
+                    borderColor: "var(--acc-border)",
+                    color: "var(--acc)",
+                  }
+                : {
+                    backgroundColor: "rgba(255,255,255,0.06)",
+                    borderColor: "rgba(255,255,255,0.12)",
+                    color: "#f5f5f7",
+                  }
+            }
+          >
+            <Mic2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Lyrics</span>
+          </button>
+          <button
             onClick={toggleTvAudio}
             disabled={connecting}
             className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold backdrop-blur-md transition opacity-75 hover:opacity-100"
@@ -359,80 +415,162 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         </div>
       </div>
 
-      {/* Centered Now Playing Hero */}
-      <div className="relative z-10 my-auto py-8 max-w-5xl w-full mx-auto flex flex-col gap-8">
-        {current ? (
-          <>
-            <div className="flex flex-col sm:flex-row items-center sm:items-center gap-7 sm:gap-10">
-              {current.track.artwork_url ? (
-                <div
-                  className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
-                  style={{
-                    boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
-                  }}
-                >
-                  <img
-                    src={current.track.artwork_url}
-                    alt=""
-                    className="h-full w-full object-cover"
+      {/* Centered Now Playing Hero (splits cleanly with Live Lyrics when available) */}
+      {(() => {
+        const hasLyrics = Boolean(
+          showLyrics && lyrics?.found && !lyrics.instrumental && lyrics.lines.length > 0
+        );
+        return (
+          <div
+            className={`relative z-10 my-auto py-6 w-full mx-auto flex flex-col gap-8 ${
+              hasLyrics ? "max-w-6xl" : "max-w-5xl"
+            }`}
+          >
+            {current ? (
+              hasLyrics && lyrics ? (
+                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] items-center gap-8 lg:gap-12">
+                  <div className="flex flex-col gap-6 min-w-0">
+                    <div className="flex flex-col sm:flex-row lg:flex-col items-center sm:items-center lg:items-start gap-6">
+                      {current.track.artwork_url ? (
+                        <div
+                          className="h-44 w-44 sm:h-52 sm:w-52 lg:h-60 lg:w-60 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
+                          style={{
+                            boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
+                          }}
+                        >
+                          <img
+                            src={current.track.artwork_url}
+                            alt=""
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                      ) : (
+                        <div className="h-44 w-44 sm:h-52 sm:w-52 lg:h-60 lg:w-60 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                          <Disc3 className="h-16 w-16 text-white/25" />
+                        </div>
+                      )}
+
+                      <div className="min-w-0 w-full text-center sm:text-left">
+                        <h1 className="text-2xl sm:text-4xl lg:text-4xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
+                          {current.track.title}
+                        </h1>
+                        <p className="text-base sm:text-xl lg:text-2xl text-white/70 mt-2 truncate">
+                          {current.track.artist}
+                        </p>
+                        <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 text-sm text-white/60">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span
+                              className="h-2 w-2 rounded-full"
+                              style={{ backgroundColor: sourceDotColor(current.track.source) }}
+                            />
+                            {sourceName(current.track.source)}
+                          </span>
+                          <span className="opacity-50">•</span>
+                          <span>
+                            by <strong className="text-white font-semibold">{current.added_by}</strong>
+                          </span>
+                          {current.is_fallback && (
+                            <>
+                              <span className="opacity-50">•</span>
+                              <span
+                                className="rounded px-2 py-0.5 text-xs font-semibold"
+                                style={{
+                                  backgroundColor: "var(--acc-soft)",
+                                  color: "var(--acc)",
+                                }}
+                              >
+                                Auto-DJ
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <TvProgress position={position} durationSec={room.playback.duration_sec || 0} />
+                  </div>
+
+                  <TvLyrics
+                    lyrics={lyrics}
+                    position={position}
+                    isPlaying={room.playback.state === "playing"}
                   />
                 </div>
               ) : (
-                <div className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
-                  <Disc3 className="h-20 w-20 text-white/25" />
-                </div>
-              )}
-
-              <div className="min-w-0 flex-1 text-center sm:text-left">
-                <h1 className="text-3xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
-                  {current.track.title}
-                </h1>
-                <p className="text-lg sm:text-2xl lg:text-3xl text-white/70 mt-2.5 truncate">
-                  {current.track.artist}
-                </p>
-                <div className="mt-4 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 text-sm text-white/60">
-                  <span className="inline-flex items-center gap-1.5">
-                    <span
-                      className="h-2 w-2 rounded-full"
-                      style={{ backgroundColor: sourceDotColor(current.track.source) }}
-                    />
-                    {sourceName(current.track.source)}
-                  </span>
-                  <span className="opacity-50">•</span>
-                  <span>
-                    by <strong className="text-white font-semibold">{current.added_by}</strong>
-                  </span>
-                  {current.is_fallback && (
-                    <>
-                      <span className="opacity-50">•</span>
-                      <span
-                        className="rounded px-2 py-0.5 text-xs font-semibold"
+                <>
+                  <div className="flex flex-col sm:flex-row items-center sm:items-center gap-7 sm:gap-10">
+                    {current.track.artwork_url ? (
+                      <div
+                        className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
                         style={{
-                          backgroundColor: "var(--acc-soft)",
-                          color: "var(--acc)",
+                          boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
                         }}
                       >
-                        Auto-DJ
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
+                        <img
+                          src={current.track.artwork_url}
+                          alt=""
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+                    ) : (
+                      <div className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                        <Disc3 className="h-20 w-20 text-white/25" />
+                      </div>
+                    )}
 
-            <TvProgress position={position} durationSec={room.playback.duration_sec || 0} />
-          </>
-        ) : (
-          <div className="py-12 text-center sm:text-left space-y-2">
-            <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight text-white/90">
-              Waiting for music
-            </h1>
-            <p className="text-base sm:text-lg text-white/55">
-              Scan the code below to add tracks from Spotify, YouTube Music, or SoundCloud.
-            </p>
+                    <div className="min-w-0 flex-1 text-center sm:text-left">
+                      <h1 className="text-3xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
+                        {current.track.title}
+                      </h1>
+                      <p className="text-lg sm:text-2xl lg:text-3xl text-white/70 mt-2.5 truncate">
+                        {current.track.artist}
+                      </p>
+                      <div className="mt-4 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 text-sm text-white/60">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className="h-2 w-2 rounded-full"
+                            style={{ backgroundColor: sourceDotColor(current.track.source) }}
+                          />
+                          {sourceName(current.track.source)}
+                        </span>
+                        <span className="opacity-50">•</span>
+                        <span>
+                          by <strong className="text-white font-semibold">{current.added_by}</strong>
+                        </span>
+                        {current.is_fallback && (
+                          <>
+                            <span className="opacity-50">•</span>
+                            <span
+                              className="rounded px-2 py-0.5 text-xs font-semibold"
+                              style={{
+                                backgroundColor: "var(--acc-soft)",
+                                color: "var(--acc)",
+                              }}
+                            >
+                              Auto-DJ
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <TvProgress position={position} durationSec={room.playback.duration_sec || 0} />
+                </>
+              )
+            ) : (
+              <div className="py-12 text-center sm:text-left space-y-2">
+                <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight text-white/90">
+                  Waiting for music
+                </h1>
+                <p className="text-base sm:text-lg text-white/55">
+                  Scan the code below to add tracks from Spotify, YouTube Music, or SoundCloud.
+                </p>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        );
+      })()}
 
       {/* Single Clean Bottom Strip: Auto-scrolling Up Next + Compact QR */}
       <div className="relative z-10 max-w-5xl w-full mx-auto flex items-end justify-between gap-6 pt-5 border-t border-white/10">

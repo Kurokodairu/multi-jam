@@ -20,6 +20,7 @@ from starlette.datastructures import Headers
 
 from app.config import settings
 from app.models import (
+    LyricsResponse,
     PlaylistDetail,
     PlaylistSummary,
     ResolveResult,
@@ -28,6 +29,7 @@ from app.models import (
     Track,
     TrackSource,
 )
+from app.providers.lyrics import lyrics_provider
 from app.providers.matcher import resolve_any_input, resolve_spotify_track_strict
 from app.providers.soundcloud import soundcloud_provider, validate_soundcloud_url
 from app.providers.spotify import spotify_provider
@@ -157,6 +159,7 @@ async def lifespan(_app: FastAPI):
     yield
     await room_manager.shutdown()
     await soundcloud_provider.close()
+    await lyrics_provider.close()
     if _MTX_HTTP and not _MTX_HTTP.is_closed:
         await _MTX_HTTP.aclose()
 
@@ -961,6 +964,21 @@ async def get_playlist_detail(
     if not detail:
         raise HTTPException(status_code=404, detail="Playlist not found")
     return detail
+
+
+@app.get("/api/lyrics", response_model=LyricsResponse)
+async def get_lyrics(
+    title: str = Query(..., min_length=1, max_length=200),
+    artist: str = Query(default="", max_length=200),
+    duration: float = Query(default=0.0, ge=0.0, le=7200.0),
+    video_id: str | None = Query(default=None, max_length=32),
+) -> LyricsResponse:
+    return await lyrics_provider.get_lyrics(
+        title=title,
+        artist=artist,
+        duration_sec=duration,
+        video_id=video_id,
+    )
 
 
 # ---- Audio Streams (Built-in MP3 + MediaMTX WebRTC/WHEP & LL-HLS Proxy) ----
