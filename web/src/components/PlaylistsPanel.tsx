@@ -265,69 +265,69 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
         </div>
       )}
 
-      {/* Optional Spotify OAuth */}
-      <div className="rounded-xl border border-white/10 bg-[#111115] p-3.5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="font-bold text-xs flex items-center gap-1.5 text-white">
-              <span className="h-2 w-2 rounded-full bg-[#1ed760]" />
-              Spotify Account
+      {/* Optional Spotify OAuth (only shown when configured in .env) */}
+      {(spotifyMe?.oauth_enabled || spotifyMe?.connected) && (
+        <div className="rounded-xl border border-white/10 bg-[#111115] p-3.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="font-bold text-xs flex items-center gap-1.5 text-white">
+                <span className="h-2 w-2 rounded-full bg-[#1ed760]" />
+                Spotify Account
+              </div>
+              <p className="text-[11px] text-[#92929e] mt-0.5">
+                {spotifyMe?.connected
+                  ? `Connected as ${spotifyMe.profile?.display_name}`
+                  : "Log in for private playlists & Liked Songs."}
+              </p>
             </div>
-            <p className="text-[11px] text-[#92929e] mt-0.5">
-              {spotifyMe?.connected
-                ? `Connected as ${spotifyMe.profile?.display_name}`
-                : spotifyMe?.oauth_enabled
-                ? "Log in for private playlists & Liked Songs."
-                : "Paste public playlist links above, or configure Spotify OAuth in .env."}
-            </p>
-          </div>
-          {spotifyMe?.connected ? (
-            <button
-              onClick={async () => {
-                await api.spotifyLogout();
-                setSpotifyMe((s) => (s ? { ...s, connected: false, profile: null } : s));
-                setSpotifyPlaylists([]);
-              }}
-              className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-2.5 py-1.5 text-[11px] font-semibold text-white"
-            >
-              <LogOut className="h-3.5 w-3.5" /> Logout
-            </button>
-          ) : spotifyMe?.oauth_enabled ? (
-            <a
-              href={`/api/spotify/login?return_to=${encodeURIComponent(`/?room=${roomCode}`)}`}
-              className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-[#1ed760] hover:bg-[#19c255] px-3 py-1.5 text-[11px] font-bold text-[#070709]"
-            >
-              <LogIn className="h-3.5 w-3.5" /> Login
-            </a>
-          ) : null}
-        </div>
-
-        {spotifyPlaylists.length > 0 && (
-          <div className="mt-3 divide-y divide-white/8 rounded-lg border border-white/8 bg-[#070709] overflow-hidden">
-            {spotifyPlaylists.map((pl) => (
+            {spotifyMe?.connected ? (
               <button
-                key={pl.id}
-                onClick={() => openPlaylist(pl)}
-                className="w-full flex items-center gap-2.5 hover:bg-white/5 px-2.5 py-2 text-left transition"
+                onClick={async () => {
+                  await api.spotifyLogout();
+                  setSpotifyMe((s) => (s ? { ...s, connected: false, profile: null } : s));
+                  setSpotifyPlaylists([]);
+                }}
+                className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-2.5 py-1.5 text-[11px] font-semibold text-white"
               >
-                {pl.artwork_url ? (
-                  <img src={pl.artwork_url} alt="" className="h-9 w-9 rounded-md object-cover shrink-0" />
-                ) : (
-                  <div className="h-9 w-9 rounded-md bg-emerald-500/15 text-emerald-300 flex items-center justify-center shrink-0">
-                    <ListMusic className="h-4 w-4" />
-                  </div>
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-semibold text-white">{pl.name}</div>
-                  <div className="truncate text-[10.5px] text-[#92929e]">
-                    {pl.track_count != null ? `${pl.track_count} tracks` : "Spotify"}
-                  </div>
-                </div>
+                <LogOut className="h-3.5 w-3.5" /> Logout
               </button>
-            ))}
+            ) : (
+              <a
+                href={`/api/spotify/login?return_to=${encodeURIComponent(`/?room=${roomCode}`)}`}
+                className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-[#1ed760] hover:bg-[#19c255] px-3 py-1.5 text-[11px] font-bold text-[#070709]"
+              >
+                <LogIn className="h-3.5 w-3.5" /> Login
+              </a>
+            )}
           </div>
-        )}
-      </div>
+
+          {spotifyPlaylists.length > 0 && (
+            <div className="mt-3 divide-y divide-white/8 rounded-lg border border-white/8 bg-[#070709] overflow-hidden">
+              {spotifyPlaylists.map((pl) => (
+                <button
+                  key={pl.id}
+                  onClick={() => openPlaylist(pl)}
+                  className="w-full flex items-center gap-2.5 hover:bg-white/5 px-2.5 py-2 text-left transition"
+                >
+                  {pl.artwork_url ? (
+                    <img src={pl.artwork_url} alt="" className="h-9 w-9 rounded-md object-cover shrink-0" />
+                  ) : (
+                    <div className="h-9 w-9 rounded-md bg-emerald-500/15 text-emerald-300 flex items-center justify-center shrink-0">
+                      <ListMusic className="h-4 w-4" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-semibold text-white">{pl.name}</div>
+                    <div className="truncate text-[10.5px] text-[#92929e]">
+                      {pl.track_count != null ? `${pl.track_count} tracks` : "Spotify"}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

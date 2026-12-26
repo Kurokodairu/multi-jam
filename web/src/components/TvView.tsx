@@ -43,7 +43,7 @@ function TvProgress({ position, durationSec }: { position: PositionStore; durati
           }}
         />
       </div>
-      <div className="flex justify-between font-mono tabular-nums text-xs sm:text-sm text-white/55">
+      <div className="flex justify-between font-mono tabular-nums text-xs sm:text-sm text-white/60">
         <span>{formatTime(shown)}</span>
         <span>{durationSec > 0 ? `-${formatTime(remaining)}` : "--:--"}</span>
       </div>
@@ -66,6 +66,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const [transport, setTransport] = useState<ActiveTransport>("off");
   const [showLyrics, setShowLyrics] = useState(true);
   const [lyrics, setLyrics] = useState<LyricsResponse | null>(null);
+  const lyricsCacheRef = useRef<Map<string, LyricsResponse>>(new Map());
   const listeningRef = useRef(false);
   const roomRef = useRef<RoomState | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -79,11 +80,49 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const currentTrackKey = current
     ? `${current.queue_item_id}:${current.track.playback_id || current.track.id}`
     : "";
+  const nextQueued = room?.queue[0] || null;
+  const nextTrackKey = nextQueued
+    ? `${nextQueued.track.playback_id || nextQueued.track.id}:${nextQueued.track.title}`
+    : "";
 
-  // Fetch synced lyrics whenever the active track changes
+  // Prefetch lyrics for the next queued track so crossfade transitions have zero delay
+  useEffect(() => {
+    if (!nextQueued) return;
+    const cacheKey = `${nextQueued.track.playback_id || nextQueued.track.id}:${nextQueued.track.title}`;
+    if (lyricsCacheRef.current.has(cacheKey)) return;
+    const ctrl = new AbortController();
+    const videoId =
+      nextQueued.track.playback_source === "ytmusic" ? nextQueued.track.playback_id : null;
+    api
+      .getLyrics(
+        {
+          title: nextQueued.track.title,
+          artist: nextQueued.track.artist,
+          duration: nextQueued.track.duration_sec || 0,
+          videoId,
+        },
+        ctrl.signal
+      )
+      .then((res) => {
+        if (!ctrl.signal.aborted) {
+          if (lyricsCacheRef.current.size > 40) lyricsCacheRef.current.clear();
+          lyricsCacheRef.current.set(cacheKey, res);
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [nextTrackKey]);
+
+  // Fetch synced lyrics whenever the active track changes (instant hit if prefetched)
   useEffect(() => {
     if (!current) {
       setLyrics(null);
+      return;
+    }
+    const cacheKey = `${current.track.playback_id || current.track.id}:${current.track.title}`;
+    const cached = lyricsCacheRef.current.get(cacheKey);
+    if (cached) {
+      setLyrics(cached);
       return;
     }
     const ctrl = new AbortController();
@@ -101,7 +140,10 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         ctrl.signal
       )
       .then((res) => {
-        if (!ctrl.signal.aborted) setLyrics(res);
+        if (!ctrl.signal.aborted) {
+          lyricsCacheRef.current.set(cacheKey, res);
+          setLyrics(res);
+        }
       })
       .catch(() => {
         if (!ctrl.signal.aborted) setLyrics(null);
@@ -421,19 +463,15 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
           showLyrics && lyrics?.found && !lyrics.instrumental && lyrics.lines.length > 0
         );
         return (
-          <div
-            className={`relative z-10 my-auto py-6 w-full mx-auto flex flex-col gap-8 ${
-              hasLyrics ? "max-w-6xl" : "max-w-5xl"
-            }`}
-          >
+          <div className="relative z-10 my-auto py-6 w-full max-w-7xl mx-auto flex flex-col gap-7">
             {current ? (
               hasLyrics && lyrics ? (
-                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] items-center gap-8 lg:gap-12">
+                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.2fr)] items-center gap-8 lg:gap-12 xl:gap-14">
                   <div className="flex flex-col gap-6 min-w-0">
-                    <div className="flex flex-col sm:flex-row lg:flex-col items-center sm:items-center lg:items-start gap-6">
+                    <div className="flex flex-col sm:flex-row lg:flex-col items-center sm:items-center lg:items-start gap-5 lg:gap-6">
                       {current.track.artwork_url ? (
                         <div
-                          className="h-44 w-44 sm:h-52 sm:w-52 lg:h-60 lg:w-60 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
+                          className="h-44 w-44 sm:h-52 sm:w-52 lg:h-64 lg:w-64 xl:h-72 xl:w-72 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
                           style={{
                             boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
                           }}
@@ -445,16 +483,16 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                           />
                         </div>
                       ) : (
-                        <div className="h-44 w-44 sm:h-52 sm:w-52 lg:h-60 lg:w-60 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
-                          <Disc3 className="h-16 w-16 text-white/25" />
+                        <div className="h-44 w-44 sm:h-52 sm:w-52 lg:h-64 lg:w-64 xl:h-72 xl:w-72 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                          <Disc3 className="h-18 w-18 text-white/25" />
                         </div>
                       )}
 
                       <div className="min-w-0 w-full text-center sm:text-left">
-                        <h1 className="text-2xl sm:text-4xl lg:text-4xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
+                        <h1 className="text-2xl sm:text-4xl lg:text-4xl xl:text-5xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
                           {current.track.title}
                         </h1>
-                        <p className="text-base sm:text-xl lg:text-2xl text-white/70 mt-2 truncate">
+                        <p className="text-base sm:text-xl lg:text-2xl text-white/75 mt-2 truncate">
                           {current.track.artist}
                         </p>
                         <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 text-sm text-white/60">
@@ -493,6 +531,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                   <TvLyrics
                     lyrics={lyrics}
                     position={position}
+                    durationSec={room.playback.duration_sec || current.track.duration_sec || 0}
                     isPlaying={room.playback.state === "playing"}
                     getLatencyMs={() => {
                       if (transport === "webrtc") {
@@ -519,7 +558,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                   <div className="flex flex-col sm:flex-row items-center sm:items-center gap-7 sm:gap-10">
                     {current.track.artwork_url ? (
                       <div
-                        className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
+                        className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 xl:h-80 xl:w-80 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
                         style={{
                           boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
                         }}
@@ -531,7 +570,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                         />
                       </div>
                     ) : (
-                      <div className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                      <div className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 xl:h-80 xl:w-80 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
                         <Disc3 className="h-20 w-20 text-white/25" />
                       </div>
                     )}
@@ -540,7 +579,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                       <h1 className="text-3xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
                         {current.track.title}
                       </h1>
-                      <p className="text-lg sm:text-2xl lg:text-3xl text-white/70 mt-2.5 truncate">
+                      <p className="text-lg sm:text-2xl lg:text-3xl text-white/75 mt-2.5 truncate">
                         {current.track.artist}
                       </p>
                       <div className="mt-4 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 text-sm text-white/60">
@@ -591,7 +630,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
       })()}
 
       {/* Single Clean Bottom Strip: Auto-scrolling Up Next + Compact QR */}
-      <div className="relative z-10 max-w-5xl w-full mx-auto flex items-end justify-between gap-6 pt-5 border-t border-white/10">
+      <div className="relative z-10 max-w-[90rem] w-full mx-auto flex items-end justify-between gap-6 pt-5 border-t border-white/10">
         <div className="min-w-0 flex-1 space-y-2.5">
           <div className="flex items-center gap-2.5 text-[11px] font-bold uppercase tracking-[0.14em] text-white/50">
             <span>Up Next</span>
@@ -627,16 +666,16 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                       <img
                         src={item.track.artwork_url}
                         alt=""
-                        className="h-10 w-10 rounded-md object-cover shrink-0 border border-white/12"
+                        className="h-11 w-11 rounded-md object-cover shrink-0 border border-white/12"
                       />
                     ) : (
-                      <div className="h-10 w-10 rounded-md bg-white/8 shrink-0 border border-white/10" />
+                      <div className="h-11 w-11 rounded-md bg-white/8 shrink-0 border border-white/10" />
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-semibold text-white/95">
+                      <div className="truncate text-sm lg:text-base font-semibold text-white/95">
                         {item.track.title}
                       </div>
-                      <div className="truncate text-xs text-white/55">
+                      <div className="truncate text-xs lg:text-sm text-white/55">
                         {item.track.artist} • {item.added_by}
                       </div>
                     </div>
@@ -669,9 +708,9 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
           )}
         </div>
 
-        <div className="shrink-0 rounded-xl bg-white text-[#070709] p-2.5 flex flex-col items-center gap-1 shadow-2xl">
-          <QRCodeSVG value={joinUrl} size={96} level="M" />
-          <div className="font-mono text-sm font-black tracking-[0.2em]">{room.room_code}</div>
+        <div className="shrink-0 rounded-xl bg-white text-[#070709] p-3 flex flex-col items-center gap-1.5 shadow-2xl">
+          <QRCodeSVG value={joinUrl} size={112} level="M" />
+          <div className="font-mono text-base font-black tracking-[0.2em]">{room.room_code}</div>
         </div>
       </div>
     </div>

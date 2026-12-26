@@ -134,6 +134,7 @@ class AudioDeck:
         self.frames_enqueued: int = 0
         self.frames_read: int = 0
         self.empty_reads: int = 0
+        self._last_underrun_log: float = 0.0
         self.eof: bool = False
         self.failed: bool = False
         self.error: str | None = None
@@ -451,6 +452,16 @@ class AudioDeck:
             if self.eof or self.failed:
                 return SILENCE_FRAME, True
             self.empty_reads += 1
+            if self.empty_reads == 3:
+                now = time.monotonic()
+                if now - self._last_underrun_log >= 5.0:
+                    self._last_underrun_log = now
+                    logger.warning(
+                        "Audio deck underrun for %s (frames_read=%d, enqueued=%d)",
+                        self.item.track.title,
+                        self.frames_read,
+                        self.frames_enqueued,
+                    )
             if self.empty_reads >= STALL_EMPTY_FRAME_LIMIT:
                 self.failed = True
                 self.error = "Track stalled mid-playback"
@@ -526,6 +537,7 @@ class StreamBroadcaster:
 
         self._subscribers: set[asyncio.Queue[bytes]] = set()
         self._mp3_idle_task: asyncio.Task[None] | None = None
+        self._last_drop_log: dict[str, float] = {}
         self._running = False
 
     @property
@@ -551,15 +563,18 @@ class StreamBroadcaster:
     def push_pcm_nowait(self, pcm_bytes: bytes) -> None:
         """Enqueue a 20ms PCM frame without ever blocking the master mixer clock."""
         if self._subscribers:
-            self._enqueue_drop_oldest(self._mp3_queue, pcm_bytes)
+            self._enqueue_drop_oldest(self._mp3_queue, pcm_bytes, "mp3_pcm")
         if settings.enable_mediamtx:
-            self._enqueue_drop_oldest(self._mtx_queue, pcm_bytes)
+            self._enqueue_drop_oldest(self._mtx_queue, pcm_bytes, "mtx_pcm")
 
-    @staticmethod
-    def _enqueue_drop_oldest(q: asyncio.Queue[bytes], data: bytes) -> None:
+    def _enqueue_drop_oldest(self, q: asyncio.Queue[bytes], data: bytes, label: str = "queue") -> None:
         if q.full():
             try:
                 q.get_nowait()
+                now = time.monotonic()
+                if now - self._last_drop_log.get(label, 0.0) >= 5.0:
+                    self._last_drop_log[label] = now
+                    logger.warning("Broadcaster dropped frame in room %s (%s full)", self.room_code, label)
             except asyncio.QueueEmpty:
                 pass
         try:
@@ -595,7 +610,7 @@ class StreamBroadcaster:
                 if not chunk:
                     break
                 for q in list(self._subscribers):
-                    self._enqueue_drop_oldest(q, chunk)
+                    self._enqueue_drop_oldest(q, chunk, "mp3_client")
         except asyncio.CancelledError:
             pass
 
@@ -792,6 +807,7 @@ class CrossfadeAudioEngine:
         self._running: bool = False
         self._loop_task: asyncio.Task[None] | None = None
         self._last_broadcast_tick: float = 0.0
+        self._last_lag_log: float = 0.0
 
     def _track_task(self, task: asyncio.Task[None]) -> asyncio.Task[None]:
         self._bg_tasks.add(task)
@@ -804,11 +820,17 @@ class CrossfadeAudioEngine:
             state = "paused" if self.paused else "playing"
         elif self._preload_task and not self._preload_task.done():
             state = "loading"
+        # Switch displayed track at the 50% crossfade midpoint (when incoming track takes over)
+        shown = (
+            self._next_deck
+            if (self._fading and self._next_deck is not None and self._fade_frame >= self._fade_total_frames // 2)
+            else self._active
+        )
         return PlaybackStatus(
             state=state,  # type: ignore[arg-type]
-            current_item=self._active.item if self._active else None,
-            position_sec=round(self._active.position_sec, 2) if self._active else 0.0,
-            duration_sec=round(self._active.duration_sec, 1) if self._active else 0.0,
+            current_item=shown.item if shown else None,
+            position_sec=round(shown.position_sec, 2) if shown else 0.0,
+            duration_sec=round(shown.duration_sec, 1) if shown else 0.0,
             crossfade_sec=self.crossfade_sec,
             volume=self.volume,
             is_crossfading=self._fading,
@@ -1094,7 +1116,11 @@ class CrossfadeAudioEngine:
                 if now < next_tick:
                     await asyncio.sleep(next_tick - now)
                 next_tick += frame_interval
-                if loop.time() - next_tick > 0.2:
+                lag = loop.time() - next_tick
+                if lag > 0.2:
+                    if now - self._last_lag_log >= 5.0:
+                        self._last_lag_log = now
+                        logger.warning("Mixer loop lagged by %.0fms in room %s", lag * 1000.0, self.room_code)
                     next_tick = loop.time() + frame_interval
 
                 try:
@@ -1166,6 +1192,8 @@ class CrossfadeAudioEngine:
             progress = self._fade_frame / max(1, self._fade_total_frames)
             mixed = equal_power_mix(out_f, in_f, progress, volume=self.volume)
             self._fade_frame += 1
+            if self._fade_frame == self._fade_total_frames // 2:
+                self._notify_state()
             if self._fade_frame >= self._fade_total_frames or out_eof or in_eof:
                 async with self._deck_lock:
                     if self._fading and self._next_deck is not None:

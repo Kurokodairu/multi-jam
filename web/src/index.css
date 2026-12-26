@@ -28,6 +28,13 @@
     -webkit-font-smoothing: antialiased;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
+
+  /* Scale mobile UI up slightly (~12%) for easier thumb tapping & readability */
+  @media (max-width: 639px) {
+    html {
+      font-size: 18px;
+    }
+  }
 }
 
 .tabular-nums {
