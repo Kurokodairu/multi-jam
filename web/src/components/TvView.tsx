@@ -495,7 +495,9 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                     position={position}
                     isPlaying={room.playback.state === "playing"}
                     getLatencyMs={() => {
-                      if (transport === "webrtc") return 350;
+                      if (transport === "webrtc") {
+                        return receiverRef.current?.getWebRtcLatencyMs() ?? 200;
+                      }
                       if (transport === "hls" || transport === "mp3") {
                         const el = audioRef.current;
                         if (el && el.buffered.length > 0 && Number.isFinite(el.currentTime)) {
@@ -508,7 +510,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                         }
                         return transport === "hls" ? 1800 : 3500;
                       }
-                      return room.stream_endpoints.whep ? 400 : 3500;
+                      return room.stream_endpoints.whep ? 220 : 3500;
                     }}
                   />
                 </div>

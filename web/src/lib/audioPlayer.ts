@@ -41,6 +41,9 @@ export class PartyAudioReceiver {
   private stalledTicks = 0;
   private wakeLock: { release: () => Promise<void> } | null = null;
   private visibilityHandler: (() => void) | null = null;
+  private webrtcLatencyMs: number | null = null;
+  private prevJitterDelay = 0;
+  private prevJitterEmitted = 0;
   public activeTransport: ActiveTransport = "off";
 
   constructor(audioEl: HTMLAudioElement, onUnexpectedDrop?: (reason: string) => void) {
@@ -73,10 +76,56 @@ export class PartyAudioReceiver {
     }
   }
 
+  public getWebRtcLatencyMs(): number | null {
+    return this.webrtcLatencyMs;
+  }
+
+  private async pollWebRtcLatency() {
+    if (!this.pc || this.activeTransport !== "webrtc") return;
+    try {
+      const stats = await this.pc.getStats();
+      let jitterSec: number | null = null;
+      let rttSec = 0;
+      stats.forEach((report) => {
+        if (report.type === "inbound-rtp" && report.kind === "audio") {
+          const delay = Number(report.jitterBufferDelay || 0);
+          const emitted = Number(report.jitterBufferEmittedCount || 0);
+          const dDelay = delay - this.prevJitterDelay;
+          const dEmitted = emitted - this.prevJitterEmitted;
+          if (dEmitted > 0 && dDelay >= 0) {
+            jitterSec = dDelay / dEmitted;
+          } else if (emitted > 0 && delay >= 0) {
+            jitterSec = delay / emitted;
+          }
+          this.prevJitterDelay = delay;
+          this.prevJitterEmitted = emitted;
+        } else if (
+          report.type === "candidate-pair" &&
+          report.state === "succeeded" &&
+          typeof report.currentRoundTripTime === "number"
+        ) {
+          rttSec = report.currentRoundTripTime;
+        }
+      });
+      if (jitterSec !== null) {
+        // Measured WebRTC jitter buffer + one-way RTT + ~120ms server Opus/MediaMTX pipeline
+        const est = Math.round((jitterSec + rttSec / 2) * 1000 + 120);
+        this.webrtcLatencyMs = Math.max(80, Math.min(1200, est));
+      }
+    } catch {
+      // ignore stats errors
+    }
+  }
+
   private startWatchdog() {
     this.stopWatchdog();
     this.lastTime = this.audioEl.currentTime;
     this.stalledTicks = 0;
+    this.prevJitterDelay = 0;
+    this.prevJitterEmitted = 0;
+    if (this.activeTransport === "webrtc") {
+      void this.pollWebRtcLatency();
+    }
 
     this.acquireWakeLock();
     if (!this.visibilityHandler && typeof document !== "undefined") {
@@ -94,6 +143,8 @@ export class PartyAudioReceiver {
       if (this.activeTransport === "webrtc") {
         if (this.pc && (this.pc.connectionState === "failed" || this.pc.connectionState === "disconnected")) {
           this.onUnexpectedDrop?.(`WebRTC ${this.pc.connectionState}`);
+        } else {
+          void this.pollWebRtcLatency();
         }
         return;
       }
@@ -335,6 +386,7 @@ export class PartyAudioReceiver {
   private async disconnectInternal(): Promise<void> {
     this.stopWatchdog();
     this.activeTransport = "off";
+    this.webrtcLatencyMs = null;
     this.audioEl.pause();
     this.audioEl.srcObject = null;
     this.audioEl.removeAttribute("src");

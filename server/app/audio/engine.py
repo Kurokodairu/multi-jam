@@ -5,6 +5,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import time
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -43,6 +44,9 @@ DECK_LOAD_MAX_ATTEMPTS = 3
 PIPE_READ_TIMEOUT_SEC = 20.0
 MP3_ENCODER_IDLE_SEC = 10.0  # keep the MP3 encoder briefly after the last listener so reconnects are instant
 CACHE_MAX_BYTES = 500 * 1024 * 1024  # 500 MB LRU audio cache on SSD
+
+_SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9.]+)")
 
 
 def _audio_cache_path(track: Track) -> Path | None:
@@ -118,12 +122,14 @@ class AudioDeck:
         self.item = item
         self._resolver = resolver
         self.start_sec: float = max(0.0, float(start_sec))
+        self.trimmed_silence_sec: float = 0.0
         self._trim_leading_silence: bool = trim_leading_silence
         self._ytdlp_proc: asyncio.subprocess.Process | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._download_task: asyncio.Task[None] | None = None
         self._pipe_task: asyncio.Task[None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
         self._frames: asyncio.Queue[np.ndarray | None] = asyncio.Queue(maxsize=1500)  # ~30s RAM cushion
         self.frames_enqueued: int = 0
         self.frames_read: int = 0
@@ -135,7 +141,7 @@ class AudioDeck:
 
     @property
     def position_sec(self) -> float:
-        return self.start_sec + self.frames_read * (FRAME_MS / 1000.0)
+        return self.start_sec + self.trimmed_silence_sec + self.frames_read * (FRAME_MS / 1000.0)
 
     @property
     def duration_sec(self) -> float:
@@ -147,20 +153,59 @@ class AudioDeck:
             return None
         return max(0.0, self.duration_sec - self.position_sec)
 
+    @property
+    def _will_trim_silence(self) -> bool:
+        return self._trim_leading_silence and self.start_sec < 0.1
+
     def _audio_filter(self) -> str:
         filters: list[str] = []
-        # Trim dead leading silence at track start (not during mid-track seek)
-        if self._trim_leading_silence and self.start_sec < 0.1:
+        # Trim dead leading silence at track start (not during mid-track seek),
+        # and log its exact duration via silencedetect so position_sec stays aligned with lyrics
+        if self._will_trim_silence:
+            filters.append("silencedetect=n=-50dB:d=0.05")
             filters.append("silenceremove=start_periods=1:start_duration=0.05:start_threshold=-50dB")
         filters.append(f"loudnorm=I={settings.target_lufs}:TP=-1.5:LRA=11:linear=false")
         return ",".join(filters)
 
+    async def _read_silence_offset(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        saw_leading_start = False
+        recorded = False
+        try:
+            while not self._closed:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    break
+                if recorded:
+                    continue
+                line = raw.decode("utf-8", "ignore")
+                if not saw_leading_start:
+                    m = _SILENCE_START_RE.search(line)
+                    if m:
+                        if float(m.group(1)) <= 0.15:
+                            saw_leading_start = True
+                        else:
+                            recorded = True
+                else:
+                    m = _SILENCE_END_RE.search(line)
+                    if m:
+                        self.trimmed_silence_sec = min(15.0, max(0.0, float(m.group(1))))
+                        recorded = True
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
     async def start(self) -> None:
         af = self._audio_filter()
+        ff_loglevel = "info" if self._will_trim_silence else "error"
+        ff_stderr = asyncio.subprocess.PIPE if self._will_trim_silence else asyncio.subprocess.DEVNULL
 
         if self._resolver is not None:
             source_input, headers = await self._resolver(self.item.track)
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", ff_loglevel]
             if source_input.startswith(("http://", "https://")):
                 cmd += ["-protocol_whitelist", "http,https,tcp,tls,crypto"]
                 if headers:
@@ -180,8 +225,10 @@ class AudioDeck:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=ff_stderr,
             )
+            if self._will_trim_silence:
+                self._stderr_task = asyncio.create_task(self._read_silence_offset())
             self._reader_task = asyncio.create_task(self._pump())
             return
 
@@ -193,7 +240,7 @@ class AudioDeck:
                 os.utime(cache_path, None)
             except OSError:
                 pass
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", ff_loglevel]
             if self.start_sec > 0.1:
                 cmd += ["-ss", f"{self.start_sec:.2f}"]
             cmd += [
@@ -208,8 +255,10 @@ class AudioDeck:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=ff_stderr,
             )
+            if self._will_trim_silence:
+                self._stderr_task = asyncio.create_task(self._read_silence_offset())
             self._reader_task = asyncio.create_task(self._pump())
             return
 
@@ -240,7 +289,7 @@ class AudioDeck:
         ytdlp_cmd.append(target_url)
 
         ffmpeg_cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "ffmpeg", "-hide_banner", "-loglevel", ff_loglevel,
             "-i", "pipe:0",
         ]
         if self.start_sec > 0.1:
@@ -263,7 +312,7 @@ class AudioDeck:
             *ffmpeg_cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=ff_stderr,
         )
         # Decouple yt-dlp network download from FFmpeg stdin backpressure:
         # 1) _download_stream downloads full ~3MB audio file at full speed (~2s) to RAM+SSD cache
@@ -271,6 +320,8 @@ class AudioDeck:
         self._raw_chunks: list[bytes] = []
         self._raw_ready = asyncio.Event()
         self._raw_done = False
+        if self._will_trim_silence:
+            self._stderr_task = asyncio.create_task(self._read_silence_offset())
         self._download_task = asyncio.create_task(self._download_stream(cache_path))
         self._pipe_task = asyncio.create_task(self._feed_ffmpeg())
         self._reader_task = asyncio.create_task(self._pump())
@@ -429,7 +480,7 @@ class AudioDeck:
     def close_nowait(self) -> asyncio.Task[None]:
         """Kill decoder & yt-dlp immediately and reap in background so mixer never stalls on SIGTERM."""
         self._closed = True
-        for t in (self._download_task, self._pipe_task, self._reader_task):
+        for t in (self._download_task, self._pipe_task, self._reader_task, self._stderr_task):
             if t and not t.done():
                 t.cancel()
         procs = [p for p in (self._ytdlp_proc, self._proc) if p is not None]

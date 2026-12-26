@@ -586,3 +586,53 @@ def test_lyrics_ttml_and_lrc_parsers():
     assert lrc_res.sync_type == "line"
     assert [ln.start_ms for ln in lrc_res.lines] == [10500, 15000, 70500]
     assert lrc_res.lines[0].end_ms == 15000
+
+
+@pytest.mark.asyncio
+async def test_audio_deck_tracks_trimmed_leading_silence(tmp_path: Path):
+    # 1.2s silence followed by 1.5s 440Hz tone
+    wav = tmp_path / "leading_silence.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1.2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+            "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1",
+            str(wav),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    item = QueueItem(
+        queue_item_id="q_sil",
+        track=Track(
+            id="sil12345678",
+            source=TrackSource.YTMUSIC,
+            playback_source="ytmusic",
+            playback_id="sil12345678",
+            title="Silence Test",
+            artist="Test",
+            duration_sec=3,
+        ),
+        added_by="Host",
+        added_by_id="m1",
+        added_at=0.0,
+    )
+
+    async def resolver(_track: Track):
+        return str(wav), {}
+
+    deck = AudioDeck(item, resolver=resolver, trim_leading_silence=True)
+    await deck.start()
+    try:
+        assert await deck.wait_ready(timeout=5.0) is True
+        # Give stderr reader a moment to capture silence_end
+        for _ in range(40):
+            if deck.trimmed_silence_sec > 0:
+                break
+            await asyncio.sleep(0.025)
+        assert 1.0 <= deck.trimmed_silence_sec <= 1.35
+        assert deck.position_sec >= 1.0
+    finally:
+        await deck.close()
