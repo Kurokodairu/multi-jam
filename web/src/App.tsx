@@ -88,6 +88,8 @@ export function App() {
     const params = new URLSearchParams(window.location.search);
     return (params.get("room") || "").toUpperCase();
   });
+  // Keep lobby layout stable while typing/deleting so the room code input never unmounts and closes mobile keyboards
+  const [joinFirst] = useState(() => Boolean(new URLSearchParams(window.location.search).get("room")));
 
   const [room, setRoom] = useState<RoomState | null>(null);
   const position = usePositionStore();
@@ -621,7 +623,7 @@ export function App() {
               />
             </div>
 
-            {joinCode ? (
+            {joinFirst ? (
               <>
                 <form onSubmit={handleJoinRoom} className="space-y-3">
                   <div>
@@ -638,11 +640,11 @@ export function App() {
                   </div>
                   <button
                     type="submit"
-                    disabled={busyLobby}
+                    disabled={busyLobby || !joinCode.trim()}
                     className="w-full flex items-center justify-center gap-2 rounded-lg bg-white hover:bg-zinc-200 disabled:opacity-50 py-2.5 text-sm font-bold text-[#070709] transition"
                   >
                     {busyLobby ? <Loader2 className="h-4 w-4 animate-spin" /> : <Radio className="h-4 w-4" />}
-                    Join Room {joinCode}
+                    {joinCode.trim() ? `Join Room ${joinCode.trim()}` : "Join Room"}
                   </button>
                 </form>
                 <button
