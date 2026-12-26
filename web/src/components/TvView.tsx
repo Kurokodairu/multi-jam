@@ -494,6 +494,22 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                     lyrics={lyrics}
                     position={position}
                     isPlaying={room.playback.state === "playing"}
+                    getLatencyMs={() => {
+                      if (transport === "webrtc") return 350;
+                      if (transport === "hls" || transport === "mp3") {
+                        const el = audioRef.current;
+                        if (el && el.buffered.length > 0 && Number.isFinite(el.currentTime)) {
+                          const bufferedAhead =
+                            el.buffered.end(el.buffered.length - 1) - el.currentTime;
+                          if (bufferedAhead > 0.1 && bufferedAhead < 10) {
+                            // Measured browser buffer + ~500ms server/encoder pipeline
+                            return Math.round(bufferedAhead * 1000 + 500);
+                          }
+                        }
+                        return transport === "hls" ? 1800 : 3500;
+                      }
+                      return room.stream_endpoints.whep ? 400 : 3500;
+                    }}
                   />
                 </div>
               ) : (

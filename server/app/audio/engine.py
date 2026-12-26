@@ -756,7 +756,7 @@ class CrossfadeAudioEngine:
         return PlaybackStatus(
             state=state,  # type: ignore[arg-type]
             current_item=self._active.item if self._active else None,
-            position_sec=round(self._active.position_sec, 1) if self._active else 0.0,
+            position_sec=round(self._active.position_sec, 2) if self._active else 0.0,
             duration_sec=round(self._active.duration_sec, 1) if self._active else 0.0,
             crossfade_sec=self.crossfade_sec,
             volume=self.volume,
