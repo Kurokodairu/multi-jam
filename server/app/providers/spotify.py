@@ -49,18 +49,24 @@ class SpotifyProvider:
         self._sessions: dict[str, dict[str, Any]] = {}
         self._loaded_disk = False
         self._http_client: httpx.AsyncClient | None = None
+        self._token_lock = asyncio.Lock()
         self._art_cache: dict[str, str] = {}
         self._art_sem = asyncio.Semaphore(8)
 
     def _http(self) -> httpx.AsyncClient:
         if self._http_client is None or self._http_client.is_closed:
             self._http_client = httpx.AsyncClient(
-                timeout=10.0,
+                timeout=15.0,
                 follow_redirects=True,
                 headers=_BROWSER_HEADERS,
                 limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
             )
         return self._http_client
+
+    async def close(self) -> None:
+        if self._http_client and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
 
     async def get_track_artwork_url(self, track_id: str) -> str | None:
         """Fast cached Spotify oEmbed lookup for track album artwork (no API key needed)."""
@@ -166,6 +172,8 @@ class SpotifyProvider:
         cutoff = time.time() - _PKCE_TTL_SEC
         for k in [k for k, v in self._pkce_states.items() if v["created_at"] < cutoff]:
             self._pkce_states.pop(k, None)
+        while len(self._pkce_states) > 200:
+            self._pkce_states.pop(next(iter(self._pkce_states)), None)
 
         params = {
             "client_id": settings.spotify_client_id,
@@ -196,17 +204,17 @@ class SpotifyProvider:
             "redirect_uri": entry["redirect_uri"],
             "code_verifier": entry["verifier"],
         }
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.post("https://accounts.spotify.com/api/token", data=payload)
-            if resp.status_code != 200:
-                raise RuntimeError(f"Spotify token exchange failed ({resp.status_code})")
-            tok = resp.json()
-            access_token = tok["access_token"]
-            me_resp = await client.get(
-                "https://api.spotify.com/v1/me",
-                headers={"Authorization": f"Bearer {access_token}"},
-            )
-            profile = me_resp.json() if me_resp.status_code == 200 else {}
+        client = self._http()
+        resp = await client.post("https://accounts.spotify.com/api/token", data=payload)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Spotify token exchange failed ({resp.status_code})")
+        tok = resp.json()
+        access_token = tok["access_token"]
+        me_resp = await client.get(
+            "https://api.spotify.com/v1/me",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        profile = me_resp.json() if me_resp.status_code == 200 else {}
 
         session_id = secrets.token_urlsafe(24)
         session = {
@@ -232,11 +240,16 @@ class SpotifyProvider:
             return None
         if time.time() < float(session["expires_at"]):
             return session["access_token"]
-        refresh_token = session.get("refresh_token")
-        if not refresh_token or not settings.spotify_client_id:
-            return None
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.post(
+        async with self._token_lock:
+            session = self._sessions.get(session_id)
+            if not session:
+                return None
+            if time.time() < float(session["expires_at"]):
+                return session["access_token"]
+            refresh_token = session.get("refresh_token")
+            if not refresh_token or not settings.spotify_client_id:
+                return None
+            resp = await self._http().post(
                 "https://accounts.spotify.com/api/token",
                 data={
                     "client_id": settings.spotify_client_id,
@@ -247,6 +260,8 @@ class SpotifyProvider:
             if resp.status_code != 200:
                 return None
             tok = resp.json()
+            if session_id not in self._sessions:
+                return None
             session["access_token"] = tok["access_token"]
             if tok.get("refresh_token"):
                 session["refresh_token"] = tok["refresh_token"]
@@ -276,11 +291,13 @@ class SpotifyProvider:
             return None
         if self._app_token and time.time() < self._app_token_exp:
             return self._app_token
-        auth = base64.b64encode(
-            f"{settings.spotify_client_id}:{settings.spotify_client_secret}".encode()
-        ).decode()
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.post(
+        async with self._token_lock:
+            if self._app_token and time.time() < self._app_token_exp:
+                return self._app_token
+            auth = base64.b64encode(
+                f"{settings.spotify_client_id}:{settings.spotify_client_secret}".encode()
+            ).decode()
+            resp = await self._http().post(
                 "https://accounts.spotify.com/api/token",
                 headers={"Authorization": f"Basic {auth}"},
                 data={"grant_type": "client_credentials"},
@@ -306,41 +323,42 @@ class SpotifyProvider:
         token = await self._get_valid_session_token(session_id)
         if not token:
             return []
+        owner_name = (self._sessions.get(session_id) or {}).get("display_name")
         playlists: list[PlaylistSummary] = [
             PlaylistSummary(
                 id="__liked__",
                 source=TrackSource.SPOTIFY,
                 name="Liked Songs",
-                owner=self._sessions[session_id].get("display_name"),
+                owner=owner_name,
                 is_private=True,
                 url="https://open.spotify.com/collection/tracks",
             )
         ]
-        async with httpx.AsyncClient(timeout=15) as client:
-            next_url: str | None = "https://api.spotify.com/v1/me/playlists?limit=50"
-            while next_url and len(playlists) < 200:
-                resp = await client.get(next_url, headers={"Authorization": f"Bearer {token}"})
-                if resp.status_code != 200:
-                    break
-                data = resp.json()
-                for item in data.get("items") or []:
-                    if not item:
-                        continue
-                    imgs = item.get("images") or []
-                    tracks_meta = item.get("tracks") or item.get("items") or {}
-                    playlists.append(
-                        PlaylistSummary(
-                            id=item["id"],
-                            source=TrackSource.SPOTIFY,
-                            name=item.get("name") or "Untitled Playlist",
-                            owner=(item.get("owner") or {}).get("display_name"),
-                            track_count=tracks_meta.get("total") if isinstance(tracks_meta, dict) else None,
-                            artwork_url=imgs[0].get("url") if imgs else None,
-                            url=(item.get("external_urls") or {}).get("spotify"),
-                            is_private=not bool(item.get("public", True)),
-                        )
+        client = self._http()
+        next_url: str | None = "https://api.spotify.com/v1/me/playlists?limit=50"
+        while next_url and len(playlists) < 200:
+            resp = await client.get(next_url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code != 200:
+                break
+            data = resp.json()
+            for item in data.get("items") or []:
+                if not item:
+                    continue
+                imgs = item.get("images") or []
+                tracks_meta = item.get("tracks") or item.get("items") or {}
+                playlists.append(
+                    PlaylistSummary(
+                        id=item["id"],
+                        source=TrackSource.SPOTIFY,
+                        name=item.get("name") or "Untitled Playlist",
+                        owner=(item.get("owner") or {}).get("display_name"),
+                        track_count=tracks_meta.get("total") if isinstance(tracks_meta, dict) else None,
+                        artwork_url=imgs[0].get("url") if imgs else None,
+                        url=(item.get("external_urls") or {}).get("spotify"),
+                        is_private=not bool(item.get("public", True)),
                     )
-                next_url = data.get("next")
+                )
+            next_url = data.get("next")
         return playlists
 
     async def get_liked_songs(self, session_id: str, limit: int = 200) -> PlaylistDetail | None:
@@ -349,25 +367,25 @@ class SpotifyProvider:
             return None
         tracks: list[Track] = []
         total = 0
-        async with httpx.AsyncClient(timeout=15) as client:
-            next_url: str | None = "https://api.spotify.com/v1/me/tracks?limit=50"
-            while next_url and len(tracks) < limit:
-                resp = await client.get(next_url, headers={"Authorization": f"Bearer {token}"})
-                if resp.status_code != 200:
-                    break
-                data = resp.json()
-                total = data.get("total", total)
-                for entry in data.get("items") or []:
-                    t = self._api_track_to_model(entry.get("track"))
-                    if t:
-                        tracks.append(t)
-                next_url = data.get("next")
+        client = self._http()
+        next_url: str | None = "https://api.spotify.com/v1/me/tracks?limit=50"
+        while next_url and len(tracks) < limit:
+            resp = await client.get(next_url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code != 200:
+                break
+            data = resp.json()
+            total = data.get("total", total)
+            for entry in data.get("items") or []:
+                t = self._api_track_to_model(entry.get("track"))
+                if t:
+                    tracks.append(t)
+            next_url = data.get("next")
         return PlaylistDetail(
             playlist=PlaylistSummary(
                 id="__liked__",
                 source=TrackSource.SPOTIFY,
                 name="Liked Songs",
-                owner=self._sessions[session_id].get("display_name"),
+                owner=(self._sessions.get(session_id) or {}).get("display_name"),
                 track_count=total or len(tracks),
                 is_private=True,
             ),
@@ -402,89 +420,88 @@ class SpotifyProvider:
             return None
         token = await self._best_token(session_id)
         if token:
-            async with httpx.AsyncClient(timeout=15) as client:
-                resp = await client.get(
-                    f"https://api.spotify.com/v1/tracks/{track_id}",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-                if resp.status_code == 200:
-                    t = self._api_track_to_model(resp.json())
-                    if t:
-                        return t
+            resp = await self._http().get(
+                f"https://api.spotify.com/v1/tracks/{track_id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if resp.status_code == 200:
+                t = self._api_track_to_model(resp.json())
+                if t:
+                    return t
 
         return await self._scrape_public_track(track_id)
 
     async def _scrape_public_track(self, track_id: str) -> Track | None:
         embed_url = f"https://open.spotify.com/embed/track/{track_id}"
         track_url = f"https://open.spotify.com/track/{track_id}"
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers=_BROWSER_HEADERS) as client:
-            embed_resp = await client.get(embed_url)
-            title = None
-            artist = None
-            duration_sec = 0
-            artwork = None
-            isrc = None
+        client = self._http()
+        embed_resp = await client.get(embed_url)
+        title = None
+        artist = None
+        duration_sec = 0
+        artwork = None
+        isrc = None
 
-            if embed_resp.status_code == 200:
-                m = _NEXT_DATA_RE.search(embed_resp.text)
-                if m:
-                    try:
-                        nd = json.loads(m.group(1))
-                        entity = (
-                            nd.get("props", {})
-                            .get("pageProps", {})
-                            .get("state", {})
-                            .get("data", {})
-                            .get("entity", {})
-                        )
-                        title = entity.get("name") or entity.get("title")
-                        artists_list = entity.get("artists") or []
-                        artist = ", ".join(a.get("name", "") for a in artists_list if a.get("name"))
-                        duration_sec = int(round((entity.get("duration") or 0) / 1000))
-                        sources = (entity.get("visualIdentity") or {}).get("image") or []
-                        if sources:
-                            artwork = sources[0].get("url")
-                        elif entity.get("coverArt", {}).get("sources"):
-                            artwork = entity["coverArt"]["sources"][0].get("url")
-                    except Exception as exc:
-                        logger.debug("Embed parse failed for %s: %s", track_id, exc)
-                isrc_m = _ISRC_RE.search(embed_resp.text)
-                if isrc_m:
-                    isrc = isrc_m.group(1)
-
-            if not isrc or not title:
+        if embed_resp.status_code == 200:
+            m = _NEXT_DATA_RE.search(embed_resp.text)
+            if m:
                 try:
-                    page_resp = await client.get(track_url)
-                    if page_resp.status_code == 200:
-                        if not isrc:
-                            isrc_m = _ISRC_RE.search(page_resp.text)
-                            if isrc_m:
-                                isrc = isrc_m.group(1)
-                        if not title:
-                            og = re.search(r'<meta property="og:title" content="([^"]+)"', page_resp.text)
-                            if og:
-                                title = og.group(1)
-                        if not artwork:
-                            og_img = re.search(r'<meta property="og:image" content="([^"]+)"', page_resp.text)
-                            if og_img:
-                                artwork = og_img.group(1)
-                except Exception:
-                    pass
+                    nd = json.loads(m.group(1))
+                    entity = (
+                        nd.get("props", {})
+                        .get("pageProps", {})
+                        .get("state", {})
+                        .get("data", {})
+                        .get("entity", {})
+                    )
+                    title = entity.get("name") or entity.get("title")
+                    artists_list = entity.get("artists") or []
+                    artist = ", ".join(a.get("name", "") for a in artists_list if a.get("name"))
+                    duration_sec = int(round((entity.get("duration") or 0) / 1000))
+                    sources = (entity.get("visualIdentity") or {}).get("image") or []
+                    if sources:
+                        artwork = sources[0].get("url")
+                    elif entity.get("coverArt", {}).get("sources"):
+                        artwork = entity["coverArt"]["sources"][0].get("url")
+                except Exception as exc:
+                    logger.debug("Embed parse failed for %s: %s", track_id, exc)
+            isrc_m = _ISRC_RE.search(embed_resp.text)
+            if isrc_m:
+                isrc = isrc_m.group(1)
 
-            if not title:
-                return None
+        if not isrc or not title:
+            try:
+                page_resp = await client.get(track_url)
+                if page_resp.status_code == 200:
+                    if not isrc:
+                        isrc_m = _ISRC_RE.search(page_resp.text)
+                        if isrc_m:
+                            isrc = isrc_m.group(1)
+                    if not title:
+                        og = re.search(r'<meta property="og:title" content="([^"]+)"', page_resp.text)
+                        if og:
+                            title = og.group(1)
+                    if not artwork:
+                        og_img = re.search(r'<meta property="og:image" content="([^"]+)"', page_resp.text)
+                        if og_img:
+                            artwork = og_img.group(1)
+            except Exception:
+                pass
 
-            return Track(
-                id=track_id,
-                source=TrackSource.SPOTIFY,
-                title=title,
-                artist=artist or "Unknown Artist",
-                duration_sec=duration_sec,
-                artwork_url=artwork,
-                source_url=track_url,
-                isrc=isrc,
-                exact_match=False,
-            )
+        if not title:
+            return None
+
+        return Track(
+            id=track_id,
+            source=TrackSource.SPOTIFY,
+            title=title,
+            artist=artist or "Unknown Artist",
+            duration_sec=duration_sec,
+            artwork_url=artwork,
+            source_url=track_url,
+            isrc=isrc,
+            exact_match=False,
+        )
 
     async def get_playlist(self, playlist_id: str, session_id: str | None = None) -> PlaylistDetail | None:
         if playlist_id == "__liked__" and session_id:
@@ -501,106 +518,105 @@ class SpotifyProvider:
         return await self._scrape_public_playlist(playlist_id)
 
     async def _get_playlist_via_api(self, playlist_id: str, token: str, limit: int = 200) -> PlaylistDetail | None:
-        async with httpx.AsyncClient(timeout=15) as client:
-            meta_resp = await client.get(
-                f"https://api.spotify.com/v1/playlists/{playlist_id}",
-                params={"fields": "id,name,owner(display_name),images,public,external_urls"},
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            if meta_resp.status_code != 200:
-                return None
-            meta = meta_resp.json()
+        client = self._http()
+        meta_resp = await client.get(
+            f"https://api.spotify.com/v1/playlists/{playlist_id}",
+            params={"fields": "id,name,owner(display_name),images,public,external_urls"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if meta_resp.status_code != 200:
+            return None
+        meta = meta_resp.json()
 
-            tracks: list[Track] = []
-            for ep in ("items", "tracks"):
-                next_url: str | None = f"https://api.spotify.com/v1/playlists/{playlist_id}/{ep}?limit=100"
-                while next_url and len(tracks) < limit:
-                    r = await client.get(next_url, headers={"Authorization": f"Bearer {token}"})
-                    if r.status_code != 200:
-                        break
-                    items_data = r.json()
-                    for entry in items_data.get("items") or []:
-                        raw_track = entry.get("track") or entry.get("item")
-                        t = self._api_track_to_model(raw_track)
-                        if t:
-                            tracks.append(t)
-                    next_url = items_data.get("next")
-                if tracks:
+        tracks: list[Track] = []
+        for ep in ("items", "tracks"):
+            next_url: str | None = f"https://api.spotify.com/v1/playlists/{playlist_id}/{ep}?limit=100"
+            while next_url and len(tracks) < limit:
+                r = await client.get(next_url, headers={"Authorization": f"Bearer {token}"})
+                if r.status_code != 200:
                     break
+                items_data = r.json()
+                for entry in items_data.get("items") or []:
+                    raw_track = entry.get("track") or entry.get("item")
+                    t = self._api_track_to_model(raw_track)
+                    if t:
+                        tracks.append(t)
+                next_url = items_data.get("next")
+            if tracks:
+                break
 
-            imgs = meta.get("images") or []
+        imgs = meta.get("images") or []
+        return PlaylistDetail(
+            playlist=PlaylistSummary(
+                id=playlist_id,
+                source=TrackSource.SPOTIFY,
+                name=meta.get("name") or "Spotify Playlist",
+                owner=(meta.get("owner") or {}).get("display_name"),
+                track_count=len(tracks),
+                artwork_url=imgs[0].get("url") if imgs else None,
+                url=f"https://open.spotify.com/playlist/{playlist_id}",
+                is_private=not bool(meta.get("public", True)),
+            ),
+            tracks=tracks,
+        )
+
+    async def _scrape_public_playlist(self, playlist_id: str) -> PlaylistDetail | None:
+        embed_url = f"https://open.spotify.com/embed/playlist/{playlist_id}"
+        resp = await self._http().get(embed_url)
+        if resp.status_code != 200:
+            return None
+        m = _NEXT_DATA_RE.search(resp.text)
+        if not m:
+            return None
+        try:
+            nd = json.loads(m.group(1))
+            entity = (
+                nd.get("props", {})
+                .get("pageProps", {})
+                .get("state", {})
+                .get("data", {})
+                .get("entity", {})
+            )
+            track_list = entity.get("trackList") or []
+            tracks: list[Track] = []
+            for item in track_list:
+                uri = item.get("uri") or ""
+                tid = self.extract_track_id(uri)
+                if not tid:
+                    continue
+                tracks.append(
+                    Track(
+                        id=tid,
+                        source=TrackSource.SPOTIFY,
+                        title=item.get("title") or "Unknown Track",
+                        artist=item.get("subtitle") or "Unknown Artist",
+                        duration_sec=int(round((item.get("duration") or 0) / 1000)),
+                        artwork_url=f"/api/spotify/art/{tid}",
+                        source_url=f"https://open.spotify.com/track/{tid}",
+                        exact_match=False,
+                    )
+                )
+            cover = None
+            if (entity.get("visualIdentity") or {}).get("image"):
+                imgs = entity["visualIdentity"]["image"]
+                cover = imgs[-1].get("url")
+            elif entity.get("coverArt", {}).get("sources"):
+                cover = entity["coverArt"]["sources"][0].get("url")
             return PlaylistDetail(
                 playlist=PlaylistSummary(
                     id=playlist_id,
                     source=TrackSource.SPOTIFY,
-                    name=meta.get("name") or "Spotify Playlist",
-                    owner=(meta.get("owner") or {}).get("display_name"),
+                    name=entity.get("name") or entity.get("title") or "Spotify Playlist",
+                    owner=entity.get("subtitle"),
                     track_count=len(tracks),
-                    artwork_url=imgs[0].get("url") if imgs else None,
+                    artwork_url=cover,
                     url=f"https://open.spotify.com/playlist/{playlist_id}",
-                    is_private=not bool(meta.get("public", True)),
                 ),
                 tracks=tracks,
             )
-
-    async def _scrape_public_playlist(self, playlist_id: str) -> PlaylistDetail | None:
-        embed_url = f"https://open.spotify.com/embed/playlist/{playlist_id}"
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True, headers=_BROWSER_HEADERS) as client:
-            resp = await client.get(embed_url)
-            if resp.status_code != 200:
-                return None
-            m = _NEXT_DATA_RE.search(resp.text)
-            if not m:
-                return None
-            try:
-                nd = json.loads(m.group(1))
-                entity = (
-                    nd.get("props", {})
-                    .get("pageProps", {})
-                    .get("state", {})
-                    .get("data", {})
-                    .get("entity", {})
-                )
-                track_list = entity.get("trackList") or []
-                tracks: list[Track] = []
-                for item in track_list:
-                    uri = item.get("uri") or ""
-                    tid = self.extract_track_id(uri)
-                    if not tid:
-                        continue
-                    tracks.append(
-                        Track(
-                            id=tid,
-                            source=TrackSource.SPOTIFY,
-                            title=item.get("title") or "Unknown Track",
-                            artist=item.get("subtitle") or "Unknown Artist",
-                            duration_sec=int(round((item.get("duration") or 0) / 1000)),
-                            artwork_url=f"/api/spotify/art/{tid}",
-                            source_url=f"https://open.spotify.com/track/{tid}",
-                            exact_match=False,
-                        )
-                    )
-                cover = None
-                if (entity.get("visualIdentity") or {}).get("image"):
-                    imgs = entity["visualIdentity"]["image"]
-                    cover = imgs[-1].get("url")
-                elif entity.get("coverArt", {}).get("sources"):
-                    cover = entity["coverArt"]["sources"][0].get("url")
-                return PlaylistDetail(
-                    playlist=PlaylistSummary(
-                        id=playlist_id,
-                        source=TrackSource.SPOTIFY,
-                        name=entity.get("name") or entity.get("title") or "Spotify Playlist",
-                        owner=entity.get("subtitle"),
-                        track_count=len(tracks),
-                        artwork_url=cover,
-                        url=f"https://open.spotify.com/playlist/{playlist_id}",
-                    ),
-                    tracks=tracks,
-                )
-            except Exception as exc:
-                logger.warning("Failed to parse Spotify embed playlist %s: %s", playlist_id, exc)
-                return None
+        except Exception as exc:
+            logger.warning("Failed to parse Spotify embed playlist %s: %s", playlist_id, exc)
+            return None
 
 
 spotify_provider = SpotifyProvider()

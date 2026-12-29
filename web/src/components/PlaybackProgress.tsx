@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { formatTime } from "../lib/api";
 import { PositionStore, usePosition } from "../lib/position";
 
@@ -8,14 +8,37 @@ interface Props {
   canControl: boolean;
   onSeek: (sec: number) => Promise<void>;
   status: string;
+  trackKey?: string;
 }
 
 /** The only part of the room view that re-renders on every playback tick. */
-export function PlaybackProgress({ position, durationSec, canControl, onSeek, status }: Props) {
+export function PlaybackProgress({
+  position,
+  durationSec,
+  canControl,
+  onSeek,
+  status,
+  trackKey,
+}: Props) {
   const positionSec = usePosition(position);
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const [seeking, setSeeking] = useState(false);
   const pct = durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0;
+
+  // Never leave a stale scrub value if the track changes mid-drag
+  useEffect(() => {
+    setScrubSec(null);
+  }, [trackKey]);
+
+  const commitSeek = async (target: number) => {
+    setScrubSec(null);
+    setSeeking(true);
+    try {
+      await onSeek(target);
+    } finally {
+      setSeeking(false);
+    }
+  };
 
   return (
     <div className="space-y-1">
@@ -32,26 +55,20 @@ export function PlaybackProgress({ position, durationSec, canControl, onSeek, st
               : Math.min(Math.floor(positionSec), Math.floor(durationSec))
           }
           onChange={(e) => setScrubSec(Number(e.target.value))}
-          onPointerUp={async () => {
+          onPointerUp={() => {
             if (scrubSec === null) return;
-            const target = scrubSec;
-            setScrubSec(null);
-            setSeeking(true);
-            try {
-              await onSeek(target);
-            } finally {
-              setSeeking(false);
-            }
+            void commitSeek(scrubSec);
           }}
-          onKeyUp={async (e) => {
+          onPointerCancel={() => setScrubSec(null)}
+          onBlur={() => setScrubSec(null)}
+          onKeyUp={(e) => {
             if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
               const target = Number((e.target as HTMLInputElement).value);
-              setScrubSec(null);
-              await onSeek(target);
+              void commitSeek(target);
             }
           }}
           aria-label="Seek track position"
-          className="dj-range w-full h-4 disabled:opacity-50"
+          className="dj-range w-full h-6 disabled:opacity-50"
         />
       ) : (
         <div className="h-1 w-full rounded-full bg-white/14 overflow-hidden">

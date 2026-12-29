@@ -636,3 +636,289 @@ async def test_audio_deck_tracks_trimmed_leading_silence(tmp_path: Path):
         assert deck.position_sec >= 1.0
     finally:
         await deck.close()
+
+
+def test_websocket_lifecycle_and_online_tracking():
+    client = TestClient(app)
+
+    # Unknown room closes with 4404
+    with pytest.raises(Exception):
+        with client.websocket_connect("/ws/ZZZZ?viewer=1") as ws:
+            ws.receive_text()
+
+    created = client.post("/api/rooms", json={"host_name": "DJ"})
+    assert created.status_code == 200
+    data = created.json()
+    code = data["room"]["room_code"]
+    host_token = data["member_token"]
+    host_id = data["member_id"]
+
+    # Newly created HTTP-only member starts offline until WS connects
+    assert data["room"]["members"][0]["online"] is False
+
+    # Bad token closes with 4401
+    with pytest.raises(Exception):
+        with client.websocket_connect(f"/ws/{code}?token=wrong") as ws:
+            ws.receive_text()
+
+    # Viewer WS receives full state and responds to ping with pong
+    with client.websocket_connect(f"/ws/{code}?viewer=1&ticks=1") as viewer_ws:
+        state_msg = viewer_ws.receive_json()
+        assert state_msg["room_code"] == code
+        assert "history" not in state_msg
+        viewer_ws.send_text("ping")
+        assert viewer_ws.receive_text() == "pong"
+
+        # Authenticated host WS flips online True, then False on disconnect
+        with client.websocket_connect(f"/ws/{code}?token={host_token}&ticks=1") as host_ws:
+            host_state = host_ws.receive_json()
+            me = next(m for m in host_state["members"] if m["user_id"] == host_id)
+            assert me["online"] is True
+            host_ws.send_text("ping")
+            assert host_ws.receive_text() == "pong"
+
+        room = room_manager.get(code)
+        assert room is not None
+        assert room.members[host_id].online is False
+
+
+def test_reorder_queue_deduplicates_ids():
+    from app.rooms import PartyRoom
+
+    room = PartyRoom(code="DEDP", host_name="Host")
+    item1 = QueueItem(
+        queue_item_id="q1",
+        track=Track(id="11111111111", source=TrackSource.YTMUSIC, title="One", artist="A", duration_sec=120),
+        added_by="Host",
+        added_by_id=room.host_id,
+        added_at=0.0,
+    )
+    item2 = QueueItem(
+        queue_item_id="q2",
+        track=Track(id="22222222222", source=TrackSource.YTMUSIC, title="Two", artist="B", duration_sec=120),
+        added_by="Host",
+        added_by_id=room.host_id,
+        added_at=1.0,
+    )
+    room.queue = [item1, item2]
+
+    asyncio.run(room.reorder_queue(["q1", "q1", "q1", "q2", "q1"], room.host_id))
+    assert [i.queue_item_id for i in room.queue] == ["q1", "q2"]
+
+
+def test_track_rejects_unsafe_urls():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Track(
+            id="bad1",
+            source=TrackSource.YTMUSIC,
+            title="Bad",
+            artist="Bad",
+            source_url="javascript:alert(1)",
+        )
+    with pytest.raises(ValidationError):
+        Track(
+            id="bad2",
+            source=TrackSource.YTMUSIC,
+            title="Bad",
+            artist="Bad",
+            artwork_url="data:image/svg+xml,<svg/>",
+        )
+    ok = Track(
+        id="ok1",
+        source=TrackSource.SPOTIFY,
+        title="Ok",
+        artist="Ok",
+        artwork_url="/api/spotify/art/" + "a" * 22,
+        source_url="https://open.spotify.com/track/" + "a" * 22,
+    )
+    assert ok.artwork_url is not None
+
+
+@pytest.mark.asyncio
+async def test_seek_clears_on_skip_and_swaps_immediately_when_paused(tmp_path: Path):
+    wav = _make_tone(tmp_path / "tone.wav", 440, duration=6)
+    item = QueueItem(
+        queue_item_id="q_seek",
+        track=Track(
+            id="33333333333",
+            source=TrackSource.YTMUSIC,
+            playback_source="ytmusic",
+            playback_id="33333333333",
+            title="Seekable",
+            artist="Test",
+            duration_sec=6,
+        ),
+        added_by="Host",
+        added_by_id="m1",
+        added_at=0.0,
+    )
+
+    async def resolver(_track: Track):
+        return str(wav), {}
+
+    engine = CrossfadeAudioEngine(
+        room_code="SEEK",
+        peek_next_item=lambda: None,
+        pop_item_by_id=lambda _id: None,
+        on_track_finished=lambda _it: None,
+        notify_state_change=lambda: None,
+        source_resolver=resolver,
+    )
+    await engine.start()
+    try:
+        deck = AudioDeck(item, resolver=resolver)
+        await deck.start()
+        assert await deck.wait_ready(timeout=5.0) is True
+        engine._active = deck
+        engine.paused = True
+
+        # Seeking while paused replaces _active immediately with no dangling _seek_deck
+        await engine.seek(2.5)
+        assert engine._seek_deck is None
+        assert engine._active is not deck
+        assert engine.status().position_sec >= 2.0
+
+        # A dangling _seek_deck is always cleared on skip
+        stale = AudioDeck(item, resolver=resolver)
+        engine._seek_deck = stale
+        skipped = await engine.skip()
+        assert skipped is True
+        assert engine._seek_deck is None
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_broadcaster_stop_unblocks_mp3_subscribers():
+    from app.audio.engine import StreamBroadcaster
+
+    b = StreamBroadcaster("STOP")
+    await b.start()
+    q = b.subscribe_mp3()
+    await b.stop()
+    sentinel = await asyncio.wait_for(q.get(), timeout=1.0)
+    assert sentinel is None
+
+
+def test_art_proxy_rejects_svg_and_sets_nosniff(monkeypatch):
+    import app.main as main_mod
+
+    class _FakeResp:
+        def __init__(self, ctype: str, data: bytes, status_code: int = 200):
+            self.status_code = status_code
+            self.headers = {"content-type": ctype, "content-length": str(len(data))}
+            self._data = data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def aiter_bytes(self, chunk_size: int = 16384):
+            for i in range(0, len(self._data), chunk_size):
+                yield self._data[i : i + chunk_size]
+
+    class _FakeClient:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def stream(self, *_a, **_kw):
+            return self._resp
+
+    main_mod._ART_CACHE.clear()
+    client = TestClient(app)
+
+    monkeypatch.setattr(main_mod, "_art_http", lambda: _FakeClient(_FakeResp("image/svg+xml", b"<svg/>")))
+    r_svg = client.get("/api/art", params={"url": "https://i.scdn.co/image/svgtest"})
+    assert r_svg.status_code == 400
+
+    monkeypatch.setattr(main_mod, "_art_http", lambda: _FakeClient(_FakeResp("image/png", b"x" * (main_mod._ART_MAX_BYTES + 10))))
+    r_big = client.get("/api/art", params={"url": "https://i.scdn.co/image/bigtest"})
+    assert r_big.status_code == 413
+
+    monkeypatch.setattr(main_mod, "_art_http", lambda: _FakeClient(_FakeResp("image/jpeg", b"\xff\xd8\xff\xe0img")))
+    r_ok = client.get("/api/art", params={"url": "https://i.scdn.co/image/oktest"})
+    assert r_ok.status_code == 200
+    assert r_ok.headers.get("x-content-type-options") == "nosniff"
+    main_mod._ART_CACHE.clear()
+
+
+def test_lyrics_enhancements_and_shielded_inflight(monkeypatch):
+    from app.providers.lyrics import LyricsProvider, _artist_candidates, parse_lrc, parse_ttml
+    from app.models import LyricsResponse
+
+    # Band names with commas / ampersands are tried intact first
+    assert _artist_candidates("Earth, Wind & Fire") == ["Earth, Wind & Fire", "Earth"]
+    assert _artist_candidates("Tyler, The Creator") == ["Tyler, The Creator", "Tyler"]
+
+    # LRC [offset:ms] applies to all timestamps (clamped >= 0)
+    lrc = "[offset:500]\n[00:01.00] First\n[00:05.00] Second\n"
+    res = parse_lrc(lrc)
+    assert res is not None
+    assert [ln.start_ms for ln in res.lines] == [1500, 5500]
+
+    # TTML nested spans skip x-roman / x-bg and keep trailing punctuation
+    ttml = """
+    <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+      <body>
+        <div>
+          <p begin="0:01.000" end="0:03.000">
+            <span begin="0:01.000" end="0:01.500">Hello</span>, <span begin="0:01.600" end="0:02.000">world<span ttm:role="x-roman">ignored</span></span>!
+            <span ttm:role="x-bg">backing</span>
+          </p>
+        </div>
+      </body>
+    </tt>
+    """
+    t_res = parse_ttml(ttml)
+    assert t_res is not None
+    assert t_res.lines[0].text == "Hello, world!"
+    assert "ignored" not in t_res.lines[0].text
+    assert "backing" not in t_res.lines[0].text
+
+    # Shielded shared in-flight fetch survives one caller cancelling
+    async def _run():
+        lp = LyricsProvider()
+
+        async def slow_fetch(*_a):
+            await asyncio.sleep(0.08)
+            return LyricsResponse(found=True, sync_type="plain", source="lrclib"), False
+
+        monkeypatch.setattr(lp, "_fetch_uncached", slow_fetch)
+        t1 = asyncio.create_task(lp.get_lyrics("Shared Song", "Artist", 180))
+        await asyncio.sleep(0.01)
+        t2 = asyncio.create_task(lp.get_lyrics("Shared Song", "Artist", 180))
+        await asyncio.sleep(0.01)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        r2 = await t2
+        assert r2.found is True
+
+    asyncio.run(_run())
+
+
+def test_matcher_folds_curly_apostrophes():
+    sp = Track(id="sp_cur", source=TrackSource.SPOTIFY, title="Love Story (Taylor\u2019s Version)", artist="Taylor Swift", duration_sec=235)
+    yt = Track(
+        id="yt123456789",
+        source=TrackSource.YTMUSIC,
+        playback_source="ytmusic",
+        playback_id="yt123456789",
+        title="Love Story (Taylor's Version)",
+        artist="Taylor Swift",
+        duration_sec=235,
+        is_official_audio=True,
+    )
+    assert is_strict_match(sp, yt, via_verified_link=False) is True
+
+
+def test_ffmpeg_cmd_uses_nostats_and_negative_silence_regex():
+    from app.audio.engine import _SILENCE_START_RE
+
+    m = _SILENCE_START_RE.search("[silencedetect @ 0x1] silence_start: -0.0416667")
+    assert m is not None
+    assert float(m.group(1)) <= 0.15

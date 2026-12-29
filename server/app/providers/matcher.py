@@ -57,9 +57,13 @@ _BRACKET_QUAL_RE = re.compile(r"\(([^)]+)\)|\[([^\]]+)\]")
 _DASH_QUAL_RE = re.compile(r"\s+-\s+(.+)$")
 
 
+def _fold_quotes(text: str) -> str:
+    return text.replace("\u2019", "'").replace("\u2018", "'")
+
+
 def _normalize(text: str) -> str:
     """Unicode-safe normalization preserving non-Latin scripts."""
-    norm = unicodedata.normalize("NFKC", text).casefold()
+    norm = _fold_quotes(unicodedata.normalize("NFKC", text)).casefold()
     norm = _FEAT_PARENS_RE.sub(" ", norm)
     norm = re.sub(r"\b(?:feat|ft)\.?\b", " ", norm)
     # Keep Unicode word chars (\w) and spaces, strip punctuation
@@ -70,7 +74,7 @@ def _normalize(text: str) -> str:
 
 def _extract_qualifiers(title: str) -> set[str]:
     """Extract both explicit version tags and any non-feat bracket/dash qualifiers."""
-    norm_full = unicodedata.normalize("NFKC", title).casefold()
+    norm_full = _fold_quotes(unicodedata.normalize("NFKC", title)).casefold()
     cleaned = _FEAT_PARENS_RE.sub(" ", norm_full)
     quals: set[str] = set()
 
@@ -141,25 +145,39 @@ def is_strict_match(spotify_track: Track, candidate: Track, via_verified_link: b
     return t_fwd >= 0.9 and t_rev >= 0.85 and (a_fwd >= 0.75 or (primary_present and a_rev >= 0.5))
 
 
+_MATCHER_HTTP: httpx.AsyncClient | None = None
+
+
+def _matcher_http() -> httpx.AsyncClient:
+    global _MATCHER_HTTP
+    if _MATCHER_HTTP is None or _MATCHER_HTTP.is_closed:
+        _MATCHER_HTTP = httpx.AsyncClient(timeout=8.0, follow_redirects=False)
+    return _MATCHER_HTTP
+
+
+async def close_matcher_http() -> None:
+    if _MATCHER_HTTP and not _MATCHER_HTTP.is_closed:
+        await _MATCHER_HTTP.aclose()
+
+
 async def lookup_odesli_ytmusic(spotify_url: str) -> str | None:
     """Query Odesli (song.link) when ODESLI_API_KEY is configured."""
     if not settings.odesli_api_key:
         return None
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
-            resp = await client.get(
-                "https://api.song.link/v1-alpha.1/links",
-                params={"url": spotify_url, "key": settings.odesli_api_key},
-            )
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            links = data.get("linksByPlatform") or {}
-            entry = links.get("youtubeMusic")
-            if entry and entry.get("url"):
-                vid = ytmusic_provider.extract_video_id(entry["url"])
-                if vid:
-                    return vid
+        resp = await _matcher_http().get(
+            "https://api.song.link/v1-alpha.1/links",
+            params={"url": spotify_url, "key": settings.odesli_api_key},
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        links = data.get("linksByPlatform") or {}
+        entry = links.get("youtubeMusic")
+        if entry and entry.get("url"):
+            vid = ytmusic_provider.extract_video_id(entry["url"])
+            if vid:
+                return vid
     except Exception as exc:
         logger.debug("Odesli lookup failed for %s: %s", spotify_url, exc)
     return None
@@ -229,7 +247,10 @@ async def _resolve_spotify_track_uncached(
         if enriched:
             spotify_track = enriched
 
-    spotify_url = spotify_track.source_url or f"https://open.spotify.com/track/{spotify_track.id}"
+    if re.fullmatch(r"[A-Za-z0-9]{22}", spotify_track.id):
+        spotify_url = f"https://open.spotify.com/track/{spotify_track.id}"
+    else:
+        spotify_url = spotify_track.source_url or f"https://open.spotify.com/track/{spotify_track.id}"
 
     # Start every lookup at once, but evaluate them in strict priority order below
     query = f"{spotify_track.artist} {spotify_track.title}".strip()
@@ -277,7 +298,7 @@ async def _pick_match(
     # 3. Search YouTube Music for strict Art Track match + confirmation candidates
     yt_candidates = await query_task
 
-    for cand in yt_candidates[:2]:
+    for cand in yt_candidates:
         if is_strict_match(spotify_track, cand, via_verified_link=False):
             return ResolveResult(
                 status="matched",

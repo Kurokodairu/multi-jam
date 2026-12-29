@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -94,15 +95,20 @@ def _item_to_track(item: dict[str, Any], official_song: bool = False) -> Track |
 
 class YouTubeMusicProvider:
     def __init__(self) -> None:
-        self._ytm: YTMusic | None = None
+        self._local = threading.local()
+        self._init_lock = threading.Lock()
 
     def _client(self, reset: bool = False) -> YTMusic:
-        if reset or self._ytm is None:
-            self._ytm = YTMusic()
-        return self._ytm
+        client = getattr(self._local, "ytm", None)
+        if reset or client is None:
+            # YTMusic wraps a non-thread-safe requests.Session and touches locale in __init__
+            with self._init_lock:
+                client = YTMusic()
+            self._local.ytm = client
+        return client
 
     def _call_with_retry(self, fn):
-        """Execute a YTMusic call, recreating the underlying session once on transient errors."""
+        """Execute a YTMusic call, recreating the thread-local session once on transient errors."""
         try:
             return fn(self._client())
         except Exception as first_err:
@@ -111,7 +117,10 @@ class YouTubeMusicProvider:
 
     async def warm_up(self) -> None:
         """Initialize YTMusic HTTP session at startup."""
-        await asyncio.to_thread(self._client)
+        try:
+            await asyncio.to_thread(self._client)
+        except Exception as exc:
+            logger.warning("YTMusic warm-up failed (will retry on first request): %s", exc)
 
     def extract_video_id(self, url_or_id: str) -> str | None:
         text = url_or_id.strip()

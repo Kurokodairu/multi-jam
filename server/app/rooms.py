@@ -22,6 +22,7 @@ from app.providers.ytmusic import validate_video_id
 ROOM_CODE_RE = re.compile(r"^[A-Z0-9]{4,6}$")
 MAX_ROOMS = 20
 MAX_QUEUE_SIZE = 100
+MAX_MEMBERS_PER_ROOM = 80
 ROOM_IDLE_TTL_SEC = 45 * 60  # 45 minutes with 0 sockets & 0 audio listeners
 ROOM_NO_MUSIC_TTL_SEC = 60 * 60  # 1 hour with no music playing (even if tabs/TV stay open)
 HOST_OFFLINE_CLAIM_SEC = 60.0
@@ -29,7 +30,7 @@ HOST_OFFLINE_CLAIM_SEC = 60.0
 
 def _gen_room_code() -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    return "".join(random.choices(alphabet, k=4))
+    return "".join(secrets.choice(alphabet) for _ in range(4))
 
 
 def _hash_token(token: str) -> str:
@@ -46,6 +47,7 @@ class _ClientSocket:
         self._on_dead = on_dead
         self._latest: str | None = None
         self._tick: str | None = None
+        self._pong_pending: bool = False
         self._event = asyncio.Event()
         self._closed = False
         self._task = asyncio.create_task(self._sender())
@@ -64,12 +66,28 @@ class _ClientSocket:
         self._tick = payload
         self._event.set()
 
+    def send_pong(self) -> None:
+        """Route pong frames through the single sender task so ws.send_text is never concurrent."""
+        if self._closed:
+            return
+        self._pong_pending = True
+        self._event.set()
+
     def _take(self) -> str | None:
+        if self._pong_pending:
+            self._pong_pending = False
+            return "pong"
         if self._latest is not None:
             msg, self._latest = self._latest, None
         else:
             msg, self._tick = self._tick, None
         return msg
+
+    async def _close_ws_safely(self) -> None:
+        try:
+            await asyncio.wait_for(self.ws.close(code=1011, reason="Send timeout"), timeout=1.0)
+        except Exception:
+            pass
 
     async def _sender(self) -> None:
         try:
@@ -82,6 +100,7 @@ class _ClientSocket:
                     except Exception:
                         self._closed = True
                         self._on_dead(self)
+                        asyncio.create_task(self._close_ws_safely())
                         return
         except asyncio.CancelledError:
             pass
@@ -133,9 +152,20 @@ class PartyRoom:
             on_track_finished=self._on_track_finished,
             notify_state_change=self.schedule_broadcast,
             notify_tick=self.broadcast_tick,
+            notify_idle_check=self.broadcast_if_changed,
         )
 
     def register_member(self, name: str, is_host: bool = False) -> tuple[str, str]:
+        if len(self.members) >= MAX_MEMBERS_PER_ROOM:
+            # Prune the oldest offline non-host member before rejecting joins
+            evict_id = next(
+                (mid for mid, m in self.members.items() if not m.online and mid != self.host_id),
+                None,
+            )
+            if evict_id is None:
+                raise RuntimeError(f"Room member limit ({MAX_MEMBERS_PER_ROOM}) reached")
+            self.members.pop(evict_id, None)
+            self._token_hashes = {h: mid for h, mid in self._token_hashes.items() if mid != evict_id}
         member_id = "m_" + uuid.uuid4().hex[:10]
         token = secrets.token_urlsafe(32)
         clean_name = (name or "Guest").strip()[:40] or "Guest"
@@ -143,7 +173,7 @@ class PartyRoom:
             user_id=member_id,
             name=clean_name,
             is_host=is_host,
-            online=True,
+            online=False,  # marked online once the WebSocket actually connects
         )
         self._token_hashes[_hash_token(token)] = member_id
         self.touch()
@@ -243,9 +273,10 @@ class PartyRoom:
         self._fallback_prep_task = asyncio.create_task(self._prepare_next_fallback_item())
 
     async def _prepare_next_fallback_item(self) -> None:
-        """Pick & verify the next playable track from the fallback playlist; auto-retries on transient outages."""
+        """Pick & verify the next playable track from the fallback playlist; stops after repeated empty passes."""
         try:
             backoff = 3.0
+            empty_passes = 0
             while self._fallback_tracks and self._fallback_next_item is None:
                 total = len(self._fallback_tracks)
                 attempts = min(total, 15)
@@ -277,7 +308,9 @@ class PartyRoom:
                             )
                         elif cand.source == TrackSource.SOUNDCLOUD and not cand.is_preview_only:
                             clean = validate_soundcloud_url(cand.playback_id or cand.source_url or "")
-                            full = cand if cand.duration_sec > 0 else await soundcloud_provider.get_track_from_url(clean)
+                            # Re-verify SoundCloud tracks with missing or preview-length (<=32s) duration
+                            needs_check = cand.duration_sec <= 0 or cand.duration_sec <= 32
+                            full = await soundcloud_provider.get_track_from_url(clean) if needs_check else cand
                             if full and not full.is_preview_only:
                                 playable = full
                     except Exception:
@@ -297,7 +330,9 @@ class PartyRoom:
                         found = True
                         return
                 if not found:
-                    # Transient network blip or temporary rate limit — wait and retry automatically
+                    empty_passes += 1
+                    if empty_passes >= 3:
+                        return
                     await asyncio.sleep(backoff)
                     backoff = min(30.0, backoff * 1.5)
         except asyncio.CancelledError:
@@ -330,6 +365,8 @@ class PartyRoom:
 
     async def set_fallback_shuffle(self, shuffle: bool) -> None:
         self.touch()
+        if self._fallback_prep_task and not self._fallback_prep_task.done():
+            self._fallback_prep_task.cancel()
         self._fallback_shuffle = shuffle
         if self._fallback_tracks:
             self._rebuild_fallback_order()
@@ -400,9 +437,10 @@ class PartyRoom:
 
     async def add_socket(
         self, ws: WebSocket, member_id: str, name: str | None = None, ticks: bool = False
-    ) -> None:
+    ) -> _ClientSocket:
         await ws.accept()
         self.touch()
+        self.engine.broadcaster.ensure_mediamtx_started()
         if member_id in self.members:
             self.members[member_id].online = True
             if name and name.strip():
@@ -415,6 +453,7 @@ class PartyRoom:
         cs = _ClientSocket(ws, member_id, self._drop_client_socket, ticks=ticks)
         self._sockets[ws] = cs
         self.schedule_broadcast()
+        return cs
 
     def _drop_client_socket(self, cs: _ClientSocket) -> None:
         self._sockets.pop(cs.ws, None)
@@ -431,13 +470,15 @@ class PartyRoom:
         if cs:
             self._drop_client_socket(cs)
 
-    async def add_viewer_socket(self, ws: WebSocket, ticks: bool = False) -> None:
+    async def add_viewer_socket(self, ws: WebSocket, ticks: bool = False) -> _ClientSocket:
         """Read-only viewer WebSocket for TV / Living Room big-screen display."""
         await ws.accept()
         self.touch()
+        self.engine.broadcaster.ensure_mediamtx_started()
         cs = _ClientSocket(ws, "__tv__", self._drop_viewer_socket, ticks=ticks)
         self._viewer_sockets[ws] = cs
         cs.send_latest(self._full_payload(self.to_state(), ticks))
+        return cs
 
     def _drop_viewer_socket(self, cs: _ClientSocket) -> None:
         self._viewer_sockets.pop(cs.ws, None)
@@ -479,6 +520,17 @@ class PartyRoom:
         for cs in clients:
             if cs.ticks:
                 cs.send_tick(tick)
+
+    def broadcast_if_changed(self) -> None:
+        """Emit full state while idle/paused only when a non-position field (e.g. can_claim_host) flips."""
+        clients = self._clients()
+        if not clients:
+            return
+        state = self.to_state()
+        key = self._state_key(state)
+        if key != self._last_sent_key:
+            self._last_sent_key = key
+            self._send_full(state, clients)
 
     def _clients(self) -> list[_ClientSocket]:
         return [*self._sockets.values(), *self._viewer_sockets.values()]
@@ -609,8 +661,12 @@ class PartyRoom:
         if not self.can_control_playback(member_id):
             raise PermissionError("Only the host can reorder the queue")
         by_id = {item.queue_item_id: item for item in self.queue}
-        new_queue = [by_id[i] for i in ordered_ids if i in by_id]
-        seen = set(ordered_ids)
+        seen: set[str] = set()
+        new_queue: list[QueueItem] = []
+        for i in ordered_ids:
+            if i in by_id and i not in seen:
+                seen.add(i)
+                new_queue.append(by_id[i])
         for item in self.queue:
             if item.queue_item_id not in seen:
                 new_queue.append(item)
@@ -624,13 +680,11 @@ class PartyRoom:
         if not current:
             return False
         if member_id == self.host_id:
-            await self.engine.skip()
-            return True
+            return await self.engine.skip()
         if member_id not in current.skip_votes:
             current.skip_votes.append(member_id)
         if len(current.skip_votes) >= self.vote_skip_threshold:
-            await self.engine.skip()
-            return True
+            return await self.engine.skip()
         self.schedule_broadcast()
         return False
 

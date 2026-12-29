@@ -174,25 +174,27 @@ export function extractArtworkPalette(artworkUrl?: string | null): Promise<Artwo
     const proxyUrl = `/api/art?url=${encodeURIComponent(artworkUrl)}`;
     let settled = false;
 
-    const finish = (palette: ArtworkPalette) => {
+    const finish = (palette: ArtworkPalette, cacheResult = true) => {
       if (settled) return;
       settled = true;
-      paletteCache.set(artworkUrl, palette);
-      if (paletteCache.size > 120) {
-        const firstKey = paletteCache.keys().next().value;
-        if (firstKey) paletteCache.delete(firstKey);
+      if (cacheResult) {
+        paletteCache.set(artworkUrl, palette);
+        if (paletteCache.size > 120) {
+          const firstKey = paletteCache.keys().next().value;
+          if (firstKey) paletteCache.delete(firstKey);
+        }
       }
       resolve(palette);
     };
 
     img.onload = () => {
       try {
-        finish(extractFromImage(img));
+        finish(extractFromImage(img), true);
       } catch {
-        finish(DEFAULT_PALETTE);
+        finish(DEFAULT_PALETTE, false);
       }
     };
-    img.onerror = () => finish(DEFAULT_PALETTE);
+    img.onerror = () => finish(DEFAULT_PALETTE, false);
     img.src = proxyUrl;
   });
 }

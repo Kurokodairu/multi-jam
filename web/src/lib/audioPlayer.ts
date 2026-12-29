@@ -12,6 +12,61 @@ export function isIOSDevice(): boolean {
   );
 }
 
+interface WakeLockSentinelLike {
+  released?: boolean;
+  release: () => Promise<void>;
+  addEventListener?: (event: "release", handler: () => void) => void;
+}
+
+export class ScreenWakeLock {
+  private sentinel: WakeLockSentinelLike | null = null;
+  private visibilityHandler: (() => void) | null = null;
+  private active = false;
+
+  async acquire(): Promise<void> {
+    this.active = true;
+    if (!this.visibilityHandler && typeof document !== "undefined") {
+      this.visibilityHandler = () => {
+        if (document.visibilityState === "visible" && this.active) {
+          void this.request();
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
+    }
+    await this.request();
+  }
+
+  private async request(): Promise<void> {
+    try {
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
+      };
+      if (!nav.wakeLock) return;
+      if (this.sentinel && !this.sentinel.released) return;
+      const sentinel = await nav.wakeLock.request("screen");
+      this.sentinel = sentinel;
+      sentinel.addEventListener?.("release", () => {
+        if (this.sentinel === sentinel) this.sentinel = null;
+      });
+    } catch {
+      // Wake Lock is best-effort (unsupported or blocked when backgrounded)
+    }
+  }
+
+  release(): void {
+    this.active = false;
+    if (this.sentinel) {
+      const s = this.sentinel;
+      this.sentinel = null;
+      s.release().catch(() => {});
+    }
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
@@ -28,6 +83,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+// Remember unreachable WebRTC (e.g. outside LAN with UDP 8189 blocked) for 5 min so reconnects skip straight to HLS/MP3
+const WEBRTC_COOLDOWN_MS = 5 * 60 * 1000;
+const SILENT_WAV_URI =
+  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+
 export class PartyAudioReceiver {
   private audioEl: HTMLAudioElement;
   private pc: RTCPeerConnection | null = null;
@@ -39,11 +99,13 @@ export class PartyAudioReceiver {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private lastTime = 0;
   private stalledTicks = 0;
-  private wakeLock: { release: () => Promise<void> } | null = null;
-  private visibilityHandler: (() => void) | null = null;
+  private wakeLock = new ScreenWakeLock();
   private webrtcLatencyMs: number | null = null;
+  private webrtcFailedUntil = 0;
   private prevJitterDelay = 0;
   private prevJitterEmitted = 0;
+  private isConnecting = false;
+  private dropNotified = false;
   public activeTransport: ActiveTransport = "off";
 
   constructor(audioEl: HTMLAudioElement, onUnexpectedDrop?: (reason: string) => void) {
@@ -52,32 +114,23 @@ export class PartyAudioReceiver {
     this.onUnexpectedDrop = onUnexpectedDrop;
   }
 
-  private async acquireWakeLock() {
-    try {
-      const nav = navigator as Navigator & {
-        wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
-      };
-      if (nav.wakeLock && !this.wakeLock) {
-        this.wakeLock = await nav.wakeLock.request("screen");
-      }
-    } catch {
-      // Wake Lock is best-effort (unsupported or blocked when backgrounded)
-    }
+  public isBoundTo(el: HTMLAudioElement): boolean {
+    return this.audioEl === el;
   }
 
-  private releaseWakeLock() {
-    if (this.wakeLock) {
-      this.wakeLock.release().catch(() => {});
-      this.wakeLock = null;
-    }
-    if (this.visibilityHandler) {
-      document.removeEventListener("visibilitychange", this.visibilityHandler);
-      this.visibilityHandler = null;
-    }
+  public resetTransportCache(): void {
+    this.webrtcFailedUntil = 0;
   }
 
   public getWebRtcLatencyMs(): number | null {
     return this.webrtcLatencyMs;
+  }
+
+  private notifyDrop(reason: string): void {
+    if (this.dropNotified || this.activeTransport === "off" || this.isConnecting) return;
+    this.dropNotified = true;
+    this.stopWatchdog();
+    this.onUnexpectedDrop?.(reason);
   }
 
   private async pollWebRtcLatency() {
@@ -119,6 +172,7 @@ export class PartyAudioReceiver {
 
   private startWatchdog() {
     this.stopWatchdog();
+    this.dropNotified = false;
     this.lastTime = this.audioEl.currentTime;
     this.stalledTicks = 0;
     this.prevJitterDelay = 0;
@@ -127,22 +181,14 @@ export class PartyAudioReceiver {
       void this.pollWebRtcLatency();
     }
 
-    this.acquireWakeLock();
-    if (!this.visibilityHandler && typeof document !== "undefined") {
-      this.visibilityHandler = () => {
-        if (document.visibilityState === "visible" && this.activeTransport !== "off") {
-          this.acquireWakeLock();
-        }
-      };
-      document.addEventListener("visibilitychange", this.visibilityHandler);
-    }
+    void this.wakeLock.acquire();
 
     // Check every 4s for silently frozen HLS/MP3 streams (3 consecutive ticks = 12s frozen -> reconnect)
     this.watchdogTimer = setInterval(() => {
-      if (this.activeTransport === "off" || this.audioEl.paused) return;
+      if (this.activeTransport === "off" || this.audioEl.paused || this.dropNotified) return;
       if (this.activeTransport === "webrtc") {
         if (this.pc && (this.pc.connectionState === "failed" || this.pc.connectionState === "disconnected")) {
-          this.onUnexpectedDrop?.(`WebRTC ${this.pc.connectionState}`);
+          this.notifyDrop(`WebRTC ${this.pc.connectionState}`);
         } else {
           void this.pollWebRtcLatency();
         }
@@ -153,7 +199,7 @@ export class PartyAudioReceiver {
         this.stalledTicks++;
         if (this.stalledTicks >= 3) {
           this.stalledTicks = 0;
-          this.onUnexpectedDrop?.("Stream stalled");
+          this.notifyDrop("Stream stalled");
         }
       } else {
         this.stalledTicks = 0;
@@ -167,19 +213,31 @@ export class PartyAudioReceiver {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
-    this.releaseWakeLock();
+    this.wakeLock.release();
   }
 
   private attachAudioWatchers() {
     if (this.audioListenersAttached) return;
     this.audioListenersAttached = true;
     const handleDrop = (label: string) => () => {
-      if (this.activeTransport !== "off") {
-        this.onUnexpectedDrop?.(label);
-      }
+      this.notifyDrop(label);
     };
     this.audioEl.addEventListener("error", handleDrop("Audio element error"));
     this.audioEl.addEventListener("ended", handleDrop("Audio stream ended"));
+  }
+
+  private primeAudioElement(): void {
+    // Invoke play() synchronously inside the user gesture so iOS/mobile Chrome don't expire activation during fallback
+    try {
+      this.audioEl.srcObject = null;
+      this.audioEl.src = SILENT_WAV_URI;
+      const p = this.audioEl.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {});
+      }
+    } catch {
+      // best-effort
+    }
   }
 
   async connect(
@@ -187,54 +245,74 @@ export class PartyAudioReceiver {
     preferred: AudioTransport = "auto"
   ): Promise<ActiveTransport> {
     const myOp = ++this.opSeq;
+    this.isConnecting = true;
+    this.dropNotified = false;
     await this.disconnectInternal();
     this.attachAudioWatchers();
 
+    // Prime synchronously before any await so fallback transports keep user activation on mobile
+    this.primeAudioElement();
+
     const ios = isIOSDevice();
+    const skipWebRtc = preferred === "auto" && Date.now() < this.webrtcFailedUntil;
     const order: Array<"webrtc" | "hls" | "mp3"> = [];
 
     if (preferred === "auto") {
       if (ios) {
         if (endpoints.hls) order.push("hls");
         order.push("mp3");
-        if (endpoints.whep) order.push("webrtc");
+        if (endpoints.whep && !skipWebRtc) order.push("webrtc");
       } else {
-        if (endpoints.whep) order.push("webrtc");
+        if (endpoints.whep && !skipWebRtc) order.push("webrtc");
         if (endpoints.hls) order.push("hls");
         order.push("mp3");
       }
     } else {
+      if (preferred === "webrtc") this.webrtcFailedUntil = 0;
       order.push(preferred);
       if (preferred !== "mp3") order.push("mp3");
     }
 
     let lastError: unknown = null;
-    for (const mode of order) {
-      if (myOp !== this.opSeq) throw new Error("Connection superseded");
-      try {
-        if (mode === "webrtc" && endpoints.whep) {
-          await this.startWebRTC(endpoints.whep, myOp);
-          this.activeTransport = "webrtc";
-          this.startWatchdog();
-          return "webrtc";
+    try {
+      for (const mode of order) {
+        if (myOp !== this.opSeq) throw new Error("Connection superseded");
+        try {
+          if (mode === "webrtc" && endpoints.whep) {
+            await this.startWebRTC(endpoints.whep, myOp);
+            this.webrtcFailedUntil = 0;
+            this.activeTransport = "webrtc";
+            this.isConnecting = false;
+            this.startWatchdog();
+            return "webrtc";
+          }
+          if (mode === "hls" && endpoints.hls) {
+            await this.startHLS(endpoints.hls, myOp);
+            this.activeTransport = "hls";
+            this.isConnecting = false;
+            this.startWatchdog();
+            return "hls";
+          }
+          if (mode === "mp3") {
+            await this.startMP3(endpoints.mp3);
+            this.activeTransport = "mp3";
+            this.isConnecting = false;
+            this.startWatchdog();
+            return "mp3";
+          }
+        } catch (err) {
+          // A newer connect/disconnect owns the audio element now; don't tear it down
+          if (myOp !== this.opSeq) throw err;
+          if (mode === "webrtc" && preferred === "auto") {
+            this.webrtcFailedUntil = Date.now() + WEBRTC_COOLDOWN_MS;
+          }
+          lastError = err;
+          await this.disconnectInternal();
         }
-        if (mode === "hls" && endpoints.hls) {
-          await this.startHLS(endpoints.hls, myOp);
-          this.activeTransport = "hls";
-          this.startWatchdog();
-          return "hls";
-        }
-        if (mode === "mp3") {
-          await this.startMP3(endpoints.mp3);
-          this.activeTransport = "mp3";
-          this.startWatchdog();
-          return "mp3";
-        }
-      } catch (err) {
-        // A newer connect/disconnect owns the audio element now; don't tear it down
-        if (myOp !== this.opSeq) throw err;
-        lastError = err;
-        await this.disconnectInternal();
+      }
+    } finally {
+      if (myOp === this.opSeq) {
+        this.isConnecting = false;
       }
     }
 
@@ -254,19 +332,6 @@ export class PartyAudioReceiver {
       this.audioEl.srcObject = remoteStream;
     };
 
-    const connectedPromise = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("WebRTC ICE connect timeout")), 6000);
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "connected") {
-          clearTimeout(timer);
-          resolve();
-        } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-          clearTimeout(timer);
-          reject(new Error(`WebRTC ${pc.connectionState}`));
-        }
-      };
-    });
-
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
 
@@ -275,7 +340,7 @@ export class PartyAudioReceiver {
         resolve();
         return;
       }
-      const timeout = setTimeout(resolve, 1500);
+      const timeout = setTimeout(resolve, 800);
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === "complete") {
           clearTimeout(timeout);
@@ -292,7 +357,7 @@ export class PartyAudioReceiver {
         body: pc.localDescription?.sdp || offer.sdp,
         signal: ctrl.signal,
       }),
-      5000,
+      3500,
       "WHEP offer"
     ).catch((e) => {
       ctrl.abort();
@@ -306,8 +371,22 @@ export class PartyAudioReceiver {
     const answerSdp = await res.text();
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
 
-    // Require genuine ICE connectivity before declaring success (so unreachable UDP 8189 falls back cleanly)
-    await connectedPromise;
+    // Start ICE connectivity timer after SDP answer arrives (never leaks unhandled rejections)
+    if (pc.connectionState !== "connected") {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("WebRTC ICE connect timeout")), 3200);
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "connected") {
+            clearTimeout(timer);
+            resolve();
+          } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+            clearTimeout(timer);
+            reject(new Error(`WebRTC ${pc.connectionState}`));
+          }
+        };
+      });
+    }
+
     if (opId !== this.opSeq) throw new Error("Connection superseded");
     if (remoteStream && this.audioEl.srcObject !== remoteStream) {
       this.audioEl.srcObject = remoteStream;
@@ -320,7 +399,7 @@ export class PartyAudioReceiver {
         this.activeTransport === "webrtc" &&
         (pc.connectionState === "failed" || pc.connectionState === "disconnected")
       ) {
-        this.onUnexpectedDrop?.(`WebRTC ${pc.connectionState}`);
+        this.notifyDrop(`WebRTC ${pc.connectionState}`);
       }
     };
   }
@@ -332,11 +411,11 @@ export class PartyAudioReceiver {
     const isApple = isIOSDevice() || navigator.vendor.startsWith("Apple");
     if (isApple && this.audioEl.canPlayType("application/vnd.apple.mpegurl")) {
       this.audioEl.src = hlsUrl;
-      await withTimeout(this.audioEl.play(), 8000, "Safari LL-HLS play");
+      await withTimeout(this.audioEl.play(), 6500, "Safari LL-HLS play");
       return;
     }
-    // Large library, only needed here: Safari plays HLS natively and most others use WebRTC
-    const { default: Hls } = await import("hls.js");
+    // Use hls.light (drops EME/subtitles/alt-audio not needed for unencrypted AAC LL-HLS)
+    const { default: Hls } = await import("hls.js/light");
     if (opId !== this.opSeq) throw new Error("Connection superseded");
     if (Hls.isSupported()) {
       const hls = new Hls({
@@ -346,7 +425,7 @@ export class PartyAudioReceiver {
       });
       this.hls = hls;
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("HLS load timeout")), 7000);
+        const timer = setTimeout(() => reject(new Error("HLS load timeout")), 6000);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           clearTimeout(timer);
           resolve();
@@ -363,7 +442,7 @@ export class PartyAudioReceiver {
       await withTimeout(this.audioEl.play(), 5000, "HLS play");
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (data.fatal && this.activeTransport === "hls") {
-          this.onUnexpectedDrop?.(`HLS fatal: ${data.details}`);
+          this.notifyDrop(`HLS fatal: ${data.details}`);
         }
       });
       return;
@@ -380,6 +459,8 @@ export class PartyAudioReceiver {
 
   async disconnect(): Promise<void> {
     ++this.opSeq;
+    this.isConnecting = false;
+    this.dropNotified = false;
     await this.disconnectInternal();
   }
 
@@ -419,14 +500,14 @@ export function updateMediaSession(
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title,
       artist: track.artist,
-      album: track.album || "DJ Site Party",
+      album: track.album || "Multi-Jam Party",
       artwork: track.artwork_url
         ? [{ src: track.artwork_url, sizes: "512x512", type: "image/jpeg" }]
         : [],
     });
   } else {
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: "DJ Site Party Radio",
+      title: "Multi-Jam Party Radio",
       artist: "Waiting for next track...",
     });
   }
@@ -438,6 +519,19 @@ export function updateMediaSession(
     navigator.mediaSession.setActionHandler("play", handlers?.onPlay || null);
     navigator.mediaSession.setActionHandler("pause", handlers?.onPause || null);
     navigator.mediaSession.setActionHandler("nexttrack", handlers?.onSkip || null);
+  } catch {
+    // ignore unsupported actions
+  }
+}
+
+export function clearMediaSession(): void {
+  if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = null;
+    navigator.mediaSession.playbackState = "none";
+    navigator.mediaSession.setActionHandler("play", null);
+    navigator.mediaSession.setActionHandler("pause", null);
+    navigator.mediaSession.setActionHandler("nexttrack", null);
   } catch {
     // ignore unsupported actions
   }

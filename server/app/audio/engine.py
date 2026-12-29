@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -43,10 +44,12 @@ STALL_EMPTY_FRAME_LIMIT = 400
 DECK_LOAD_MAX_ATTEMPTS = 3
 PIPE_READ_TIMEOUT_SEC = 20.0
 MP3_ENCODER_IDLE_SEC = 10.0  # keep the MP3 encoder briefly after the last listener so reconnects are instant
-CACHE_MAX_BYTES = 500 * 1024 * 1024  # 500 MB LRU audio cache on SSD
+MAX_MP3_SUBSCRIBERS = 64
+MAX_RAW_BUFFER_BYTES = 16 * 1024 * 1024  # bound in-RAM download cushion to 16 MB
 
-_SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9.]+)")
+_SILENCE_START_RE = re.compile(r"silence_start:\s*(-?[0-9.]+)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9.]+)")
+_CACHE_PRUNE_LOCK = threading.Lock()
 
 
 def _audio_cache_path(track: Track) -> Path | None:
@@ -56,20 +59,47 @@ def _audio_cache_path(track: Track) -> Path | None:
     return Path(settings.audio_cache_dir) / f"{key}.audio"
 
 
-def _prune_audio_cache() -> None:
+def cleanup_orphaned_part_files() -> None:
+    """Remove incomplete *.part.* downloads left behind by crashes or SIGKILL."""
     try:
         cache_dir = Path(settings.audio_cache_dir)
         if not cache_dir.exists():
             return
-        files = [p for p in cache_dir.glob("*.audio") if p.is_file()]
-        total = sum(p.stat().st_size for p in files)
-        if total <= CACHE_MAX_BYTES:
+        for p in cache_dir.glob("*.part.*"):
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _prune_audio_cache() -> None:
+    max_bytes = max(16, int(settings.audio_cache_max_mb)) * 1024 * 1024
+    if not _CACHE_PRUNE_LOCK.acquire(blocking=False):
+        return
+    try:
+        cache_dir = Path(settings.audio_cache_dir)
+        if not cache_dir.exists():
             return
-        files.sort(key=lambda p: p.stat().st_atime)
-        for p in files:
-            if total <= CACHE_MAX_BYTES * 0.8:
+        entries: list[tuple[Path, int, float]] = []
+        total = 0
+        for p in cache_dir.glob("*.audio"):
+            try:
+                st = p.stat()
+                if not p.is_file():
+                    continue
+                entries.append((p, st.st_size, st.st_mtime))
+                total += st.st_size
+            except OSError:
+                continue
+        if total <= max_bytes:
+            return
+        entries.sort(key=lambda item: item[2])
+        for p, sz, _ in entries:
+            if total <= max_bytes * 0.8:
                 break
-            sz = p.stat().st_size
             try:
                 p.unlink()
                 total -= sz
@@ -77,20 +107,11 @@ def _prune_audio_cache() -> None:
                 pass
     except Exception:
         pass
+    finally:
+        _CACHE_PRUNE_LOCK.release()
+
 
 SourceResolver = Callable[[Track], Awaitable[tuple[str, dict[str, str]]]]
-
-
-async def default_source_resolver(track: Track) -> tuple[str, dict[str, str]]:
-    """Resolve ONLY validated YouTube Music IDs or HTTPS SoundCloud URLs server-side (no file://)."""
-    if track.playback_source == "soundcloud":
-        raw_url = track.playback_id or track.source_url or ""
-        clean_url = validate_soundcloud_url(raw_url)
-        return await soundcloud_provider.resolve_stream_url(clean_url)
-    if track.playback_source == "ytmusic":
-        vid = validate_video_id(track.playback_id or track.id)
-        return await ytmusic_provider.resolve_stream_url(vid)
-    raise RuntimeError(f"Track {track.title!r} has no validated playable source")
 
 
 def equal_power_mix(
@@ -139,6 +160,13 @@ class AudioDeck:
         self.failed: bool = False
         self.error: str | None = None
         self._closed: bool = False
+        self._raw_chunks: list[bytes] = []
+        self._raw_bytes: int = 0
+        self._raw_ready: asyncio.Event = asyncio.Event()
+        self._raw_space: asyncio.Event = asyncio.Event()
+        self._raw_space.set()
+        self._raw_done: bool = False
+        self._pipe_active: bool = False
 
     @property
     def position_sec(self) -> float:
@@ -174,26 +202,43 @@ class AudioDeck:
             return
         saw_leading_start = False
         recorded = False
+        buf = bytearray()
         try:
             while not self._closed:
-                raw = await proc.stderr.readline()
-                if not raw:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
                     break
                 if recorded:
                     continue
-                line = raw.decode("utf-8", "ignore")
-                if not saw_leading_start:
-                    m = _SILENCE_START_RE.search(line)
-                    if m:
-                        if float(m.group(1)) <= 0.15:
-                            saw_leading_start = True
-                        else:
+                buf.extend(chunk)
+                # Keep buffer bounded even if FFmpeg emits an unusually long line without newline
+                if len(buf) > 32768:
+                    del buf[:-4096]
+                while True:
+                    nl = buf.find(b"\n")
+                    cr = buf.find(b"\r")
+                    idxs = [i for i in (nl, cr) if i != -1]
+                    if not idxs:
+                        break
+                    cut = min(idxs)
+                    line = bytes(buf[:cut]).decode("utf-8", "ignore")
+                    del buf[: cut + 1]
+                    if not line:
+                        continue
+                    if not saw_leading_start:
+                        m = _SILENCE_START_RE.search(line)
+                        if m:
+                            if float(m.group(1)) <= 0.15:
+                                saw_leading_start = True
+                            else:
+                                recorded = True
+                                break
+                    else:
+                        m = _SILENCE_END_RE.search(line)
+                        if m:
+                            self.trimmed_silence_sec = min(15.0, max(0.0, float(m.group(1))))
                             recorded = True
-                else:
-                    m = _SILENCE_END_RE.search(line)
-                    if m:
-                        self.trimmed_silence_sec = min(15.0, max(0.0, float(m.group(1))))
-                        recorded = True
+                            break
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -206,7 +251,7 @@ class AudioDeck:
 
         if self._resolver is not None:
             source_input, headers = await self._resolver(self.item.track)
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", ff_loglevel]
+            cmd = ["ffmpeg", "-hide_banner", "-nostats", "-loglevel", ff_loglevel]
             if source_input.startswith(("http://", "https://")):
                 cmd += ["-protocol_whitelist", "http,https,tcp,tls,crypto"]
                 if headers:
@@ -241,7 +286,7 @@ class AudioDeck:
                 os.utime(cache_path, None)
             except OSError:
                 pass
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", ff_loglevel]
+            cmd = ["ffmpeg", "-hide_banner", "-nostats", "-loglevel", ff_loglevel]
             if self.start_sec > 0.1:
                 cmd += ["-ss", f"{self.start_sec:.2f}"]
             cmd += [
@@ -278,6 +323,7 @@ class AudioDeck:
             "--quiet",
             "--no-warnings",
             "--no-playlist",
+            "--max-filesize", "150M",
             "--retries", "3",
             "--fragment-retries", "3",
             "--socket-timeout", "10",
@@ -290,7 +336,7 @@ class AudioDeck:
         ytdlp_cmd.append(target_url)
 
         ffmpeg_cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", ff_loglevel,
+            "ffmpeg", "-hide_banner", "-nostats", "-loglevel", ff_loglevel,
             "-i", "pipe:0",
         ]
         if self.start_sec > 0.1:
@@ -318,9 +364,13 @@ class AudioDeck:
         # Decouple yt-dlp network download from FFmpeg stdin backpressure:
         # 1) _download_stream downloads full ~3MB audio file at full speed (~2s) to RAM+SSD cache
         # 2) _feed_ffmpeg streams those bytes into FFmpeg stdin at whatever pace FFmpeg consumes
-        self._raw_chunks: list[bytes] = []
+        self._raw_chunks = []
+        self._raw_bytes = 0
         self._raw_ready = asyncio.Event()
+        self._raw_space = asyncio.Event()
+        self._raw_space.set()
         self._raw_done = False
+        self._pipe_active = True
         if self._will_trim_silence:
             self._stderr_task = asyncio.create_task(self._read_silence_offset())
         self._download_task = asyncio.create_task(self._download_stream(cache_path))
@@ -343,6 +393,11 @@ class AudioDeck:
                 part_path = None
         try:
             while not self._closed:
+                while self._pipe_active and self._raw_bytes >= MAX_RAW_BUFFER_BYTES and not self._closed:
+                    self._raw_space.clear()
+                    await self._raw_space.wait()
+                if self._closed:
+                    break
                 chunk = await asyncio.wait_for(
                     proc.stdout.read(65536),
                     timeout=PIPE_READ_TIMEOUT_SEC,
@@ -361,8 +416,13 @@ class AudioDeck:
                         cache_file.close()
                         cache_file = None
                 self._raw_chunks.append(chunk)
+                self._raw_bytes += len(chunk)
                 self._raw_ready.set()
         except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
             if not self._raw_done:  # a slow exit after EOF only means "do not cache"
                 self.failed = True
                 self.error = "Upstream audio download timed out"
@@ -372,6 +432,7 @@ class AudioDeck:
         finally:
             self._raw_done = True
             self._raw_ready.set()
+            self._raw_space.set()
             if cache_file is not None:
                 try:
                     cache_file.close()
@@ -390,12 +451,16 @@ class AudioDeck:
     async def _feed_ffmpeg(self) -> None:
         assert self._proc is not None and self._proc.stdin is not None
         idx = 0
+        self._pipe_active = True
         try:
             while not self._closed:
                 while idx < len(self._raw_chunks):
                     chunk = self._raw_chunks[idx]
                     self._raw_chunks[idx] = b""  # release RAM as FFmpeg consumes it
                     idx += 1
+                    self._raw_bytes = max(0, self._raw_bytes - len(chunk))
+                    if self._raw_bytes < MAX_RAW_BUFFER_BYTES // 2:
+                        self._raw_space.set()
                     self._proc.stdin.write(chunk)
                     # No timeout on drain(): FFmpeg naturally pauses stdin while the 30s PCM cushion is full
                     await self._proc.stdin.drain()
@@ -407,6 +472,8 @@ class AudioDeck:
         except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError):
             pass
         finally:
+            self._pipe_active = False
+            self._raw_space.set()
             try:
                 self._proc.stdin.close()
             except Exception:
@@ -557,14 +624,19 @@ class StreamBroadcaster:
             return
         self._running = True
         self._mp3_writer = asyncio.create_task(self._mp3_writer_loop())
-        if settings.enable_mediamtx:
+
+    def ensure_mediamtx_started(self) -> None:
+        """Lazily start the MediaMTX dual-codec FFmpeg publisher only when a room is actually used."""
+        if not settings.enable_mediamtx or not self._running:
+            return
+        if self._mtx_writer is None or self._mtx_writer.done():
             self._mtx_writer = asyncio.create_task(self._mtx_writer_loop())
 
     def push_pcm_nowait(self, pcm_bytes: bytes) -> None:
         """Enqueue a 20ms PCM frame without ever blocking the master mixer clock."""
         if self._subscribers:
             self._enqueue_drop_oldest(self._mp3_queue, pcm_bytes, "mp3_pcm")
-        if settings.enable_mediamtx:
+        if settings.enable_mediamtx and self._mtx_writer is not None and not self._mtx_writer.done():
             self._enqueue_drop_oldest(self._mtx_queue, pcm_bytes, "mtx_pcm")
 
     def _enqueue_drop_oldest(self, q: asyncio.Queue[bytes], data: bytes, label: str = "queue") -> None:
@@ -720,8 +792,10 @@ class StreamBroadcaster:
             except Exception:
                 pass
 
-    def subscribe_mp3(self) -> asyncio.Queue[bytes]:
-        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=128)
+    def subscribe_mp3(self) -> asyncio.Queue[bytes | None]:
+        if len(self._subscribers) >= MAX_MP3_SUBSCRIBERS:
+            raise RuntimeError("Too many audio listeners in this room")
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
         if self._mp3_idle_task:
             self._mp3_idle_task.cancel()
             self._mp3_idle_task = None
@@ -731,7 +805,7 @@ class StreamBroadcaster:
         self._subscribers.add(q)
         return q
 
-    def unsubscribe_mp3(self, q: asyncio.Queue[bytes]) -> None:
+    def unsubscribe_mp3(self, q: asyncio.Queue[bytes | None]) -> None:
         self._subscribers.discard(q)
         if not self._subscribers and self._running:
             if self._mp3_idle_task:
@@ -747,6 +821,17 @@ class StreamBroadcaster:
 
     async def stop(self) -> None:
         self._running = False
+        # Unblock any open HTTP MP3 listeners so they disconnect cleanly
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
         for task in (self._mp3_writer, self._mp3_reader, self._mp3_idle_task, self._mtx_writer, self._mtx_stderr):
             if task and not task.done():
                 task.cancel()
@@ -773,6 +858,7 @@ class CrossfadeAudioEngine:
         notify_state_change: Callable[[], None],
         source_resolver: SourceResolver | None = None,
         notify_tick: Callable[[], None] | None = None,
+        notify_idle_check: Callable[[], None] | None = None,
     ) -> None:
         self.room_code = room_code
         self._peek_next = peek_next_item
@@ -780,6 +866,7 @@ class CrossfadeAudioEngine:
         self._on_finished = on_track_finished
         self._notify_state = notify_state_change
         self._notify_tick = notify_tick or notify_state_change
+        self._notify_idle_check = notify_idle_check
         self._resolver = source_resolver
 
         self.broadcaster = StreamBroadcaster(room_code)
@@ -793,6 +880,7 @@ class CrossfadeAudioEngine:
         self._next_item_id: str | None = None
         self._preload_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._reap_tasks: set[asyncio.Task[None]] = set()
 
         self._fading: bool = False
         self._fade_frame: int = 0
@@ -807,12 +895,24 @@ class CrossfadeAudioEngine:
         self._running: bool = False
         self._loop_task: asyncio.Task[None] | None = None
         self._last_broadcast_tick: float = 0.0
+        self._last_idle_check: float = 0.0
         self._last_lag_log: float = 0.0
 
     def _track_task(self, task: asyncio.Task[None]) -> asyncio.Task[None]:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
+
+    def _track_reap(self, task: asyncio.Task[None]) -> asyncio.Task[None]:
+        self._reap_tasks.add(task)
+        task.add_done_callback(self._reap_tasks.discard)
+        return task
+
+    def _clear_seek_deck_locked(self) -> None:
+        if self._seek_deck is not None:
+            self._track_reap(self._seek_deck.close_nowait())
+            self._seek_deck = None
+        self._seek_fade_frame = 0
 
     def status(self) -> PlaybackStatus:
         state = "idle"
@@ -846,13 +946,13 @@ class CrossfadeAudioEngine:
 
     async def stop(self) -> None:
         self._running = False
-        if self._loop_task and not self._loop_task.done():
-            self._loop_task.cancel()
-        if self._preload_task and not self._preload_task.done():
-            self._preload_task.cancel()
-        for t in list(self._bg_tasks):
-            if not t.done():
+        to_await: list[asyncio.Task[None]] = []
+        for t in (self._loop_task, self._preload_task, *list(self._bg_tasks)):
+            if t and not t.done():
                 t.cancel()
+                to_await.append(t)
+        if to_await:
+            await asyncio.gather(*to_await, return_exceptions=True)
         if self._active:
             await self._active.close()
             self._active = None
@@ -863,6 +963,8 @@ class CrossfadeAudioEngine:
             await self._seek_deck.close()
             self._seek_deck = None
         await self.broadcaster.stop()
+        if self._reap_tasks:
+            await asyncio.gather(*list(self._reap_tasks), return_exceptions=True)
 
     def notify_queue_updated(self) -> None:
         """Schedule background queue reconciliation without blocking HTTP callers."""
@@ -874,7 +976,7 @@ class CrossfadeAudioEngine:
             # Discard pre-buffered deck if its queue item was removed or moved out of position 0
             if self._next_deck is not None and not self._fading:
                 if peek is None or peek.queue_item_id != self._next_item_id:
-                    self._track_task(self._next_deck.close_nowait())
+                    self._track_reap(self._next_deck.close_nowait())
                     self._next_deck = None
                     self._next_item_id = None
                     self._notify_state()
@@ -927,7 +1029,10 @@ class CrossfadeAudioEngine:
                             deck = attempt_deck
                             ready = True
                             break
-                        self._track_task(attempt_deck.close_nowait())
+                        self._track_reap(attempt_deck.close_nowait())
+                    except asyncio.CancelledError:
+                        self._track_reap(attempt_deck.close_nowait())
+                        raise
                     except Exception as exc:
                         logger.warning(
                             "Track load attempt %d/%d failed for %s: %s",
@@ -936,7 +1041,7 @@ class CrossfadeAudioEngine:
                             candidate.track.title,
                             exc,
                         )
-                        self._track_task(attempt_deck.close_nowait())
+                        self._track_reap(attempt_deck.close_nowait())
                     if attempt + 1 < DECK_LOAD_MAX_ATTEMPTS:
                         await asyncio.sleep(0.8 * (attempt + 1))
 
@@ -944,8 +1049,8 @@ class CrossfadeAudioEngine:
                     current_head = self._peek_next()
                     if current_head is None or current_head.queue_item_id != cand_id:
                         if deck is not None:
-                            self._track_task(deck.close_nowait())
-                        if self._active is None and current_head is not None:
+                            self._track_reap(deck.close_nowait())
+                        if current_head is not None:
                             continue
                         return
 
@@ -973,6 +1078,7 @@ class CrossfadeAudioEngine:
 
     def _promote_next_locked(self) -> None:
         """Promote `_next_deck` to `_active` and pop its exact queue item if still present."""
+        self._clear_seek_deck_locked()
         old = self._active
         self._active = self._next_deck
         self._next_deck = None
@@ -983,11 +1089,13 @@ class CrossfadeAudioEngine:
         self._tail_silent_frames = 0
         self.paused = False
 
+        if self._active is not None:
+            self.broadcaster.ensure_mediamtx_started()
         if next_id:
             self._pop_by_id(next_id)
         if old is not None:
             self._on_finished(old.item)
-            self._track_task(old.close_nowait())
+            self._track_reap(old.close_nowait())
         # Immediately start pre-buffering the NEXT queued track so future skips are instant!
         if self._peek_next() is not None:
             self._ensure_preload_locked()
@@ -1006,9 +1114,9 @@ class CrossfadeAudioEngine:
         self._notify_state()
 
     async def seek(self, position_sec: float) -> None:
-        """Seek the currently playing track smoothly with a 250ms micro-crossfade."""
+        """Seek the currently playing track smoothly with a 250ms micro-crossfade (or instant while paused)."""
         async with self._deck_lock:
-            if self._active is None:
+            if self._active is None or self._fading:
                 return
             item = self._active.item
             dur = self._active.duration_sec
@@ -1026,40 +1134,52 @@ class CrossfadeAudioEngine:
             await new_deck.start()
             ready = await new_deck.wait_ready(timeout=12.0)
             if not ready:
-                self._track_task(new_deck.close_nowait())
+                self._track_reap(new_deck.close_nowait())
                 return
+        except asyncio.CancelledError:
+            self._track_reap(new_deck.close_nowait())
+            raise
         except Exception as exc:
             logger.warning("Seek failed for %s: %s", item.track.title, exc)
-            self._track_task(new_deck.close_nowait())
+            self._track_reap(new_deck.close_nowait())
             return
 
         async with self._deck_lock:
-            if self._active is None or self._active.item.queue_item_id != item.queue_item_id:
-                self._track_task(new_deck.close_nowait())
+            if (
+                self._active is None
+                or self._fading
+                or self._active.item.queue_item_id != item.queue_item_id
+            ):
+                self._track_reap(new_deck.close_nowait())
                 return
-            if self._seek_deck is not None:
-                self._track_task(self._seek_deck.close_nowait())
-            self._seek_deck = new_deck
-            self._seek_fade_frame = 0
+            self._clear_seek_deck_locked()
             self._tail_silent_frames = 0
+            if self.paused:
+                old = self._active
+                self._active = new_deck
+                self._track_reap(old.close_nowait())
+            else:
+                self._seek_deck = new_deck
+                self._seek_fade_frame = 0
             self._notify_state()
 
-    async def skip(self) -> None:
+    async def skip(self) -> bool:
         """
         Crossfade smoothly (1.5s) into the next track.
         Debounced & serialized so rapid double-clicks NEVER skip two songs at once!
+        Returns True if a skip/fade was actually triggered.
         """
         async with self._deck_lock:
             now = time.monotonic()
             cooldown = min(0.8, max(0.25, self.crossfade_sec))
             # Ignore duplicate skip presses while already crossfading, processing a skip, or right after a fade
             if self._fading or self._skip_in_flight or (now - self._last_skip_at) < cooldown:
-                return
+                return False
 
             if self._active is None:
                 if self._peek_next() is not None:
                     self._ensure_preload_locked()
-                return
+                return False
 
             self._skip_in_flight = True
             self._last_skip_at = now
@@ -1077,12 +1197,14 @@ class CrossfadeAudioEngine:
                     pass
 
             async with self._deck_lock:
+                self._clear_seek_deck_locked()
                 if self._active is None:
                     if self._next_deck is not None:
                         self._promote_next_locked()
+                        return True
                     elif self._peek_next() is not None:
                         self._ensure_preload_locked()
-                    return
+                    return False
 
                 if self._next_deck is not None and not self._fading:
                     if self._next_item_id:
@@ -1094,14 +1216,17 @@ class CrossfadeAudioEngine:
                     self._fade_total_frames = max(1, int(fade_sec * 1000 / FRAME_MS))
                     self.paused = False
                     self._notify_state()
+                    return True
                 elif not self._fading:
                     old = self._active
                     self._active = None
                     self._on_finished(old.item)
-                    self._track_task(old.close_nowait())
+                    self._track_reap(old.close_nowait())
                     if self._peek_next() is not None:
                         self._ensure_preload_locked()
                     self._notify_state()
+                    return True
+                return False
         finally:
             self._skip_in_flight = False
 
@@ -1133,6 +1258,9 @@ class CrossfadeAudioEngine:
                 if self._active and not self.paused and (now - self._last_broadcast_tick) >= 1.0:
                     self._last_broadcast_tick = now
                     self._notify_tick()
+                elif self._notify_idle_check and (not self._active or self.paused) and (now - self._last_idle_check) >= 2.0:
+                    self._last_idle_check = now
+                    self._notify_idle_check()
         except asyncio.CancelledError:
             pass
 
@@ -1150,6 +1278,8 @@ class CrossfadeAudioEngine:
         ):
             async with self._deck_lock:
                 self._ensure_preload_locked()
+            if self._active is None or self.paused:
+                return SILENCE_BYTES
 
         # Start automatic equal-power crossfade when entering the tail window
         if (
@@ -1160,7 +1290,8 @@ class CrossfadeAudioEngine:
             and self._next_deck is not None
         ):
             async with self._deck_lock:
-                if self._next_deck is not None and not self._fading:
+                if self._active is not None and self._next_deck is not None and not self._fading:
+                    self._clear_seek_deck_locked()
                     if self._next_item_id:
                         self._pop_by_id(self._next_item_id)
                         self._next_item_id = None
@@ -1168,6 +1299,8 @@ class CrossfadeAudioEngine:
                     self._fade_frame = 0
                     self._fade_total_frames = max(1, int(min(rem, self.crossfade_sec) * 1000 / FRAME_MS))
                     self._notify_state()
+            if self._active is None or self.paused:
+                return SILENCE_BYTES
 
         if self._seek_deck is not None:
             out_f, _ = self._active.read_frame_nowait()
@@ -1181,8 +1314,9 @@ class CrossfadeAudioEngine:
                         old = self._active
                         self._active = self._seek_deck
                         self._seek_deck = None
+                        self._seek_fade_frame = 0
                         if old:
-                            self._track_task(old.close_nowait())
+                            self._track_reap(old.close_nowait())
                         self._notify_state()
             return mixed.tobytes()
 
@@ -1219,7 +1353,8 @@ class CrossfadeAudioEngine:
                 self._tail_silent_frames = 0
             if self._tail_silent_frames >= TAIL_SILENCE_TRIGGER_FRAMES:
                 async with self._deck_lock:
-                    if self._next_deck is not None and not self._fading:
+                    if self._active is not None and self._next_deck is not None and not self._fading:
+                        self._clear_seek_deck_locked()
                         if self._next_item_id:
                             self._pop_by_id(self._next_item_id)
                             self._next_item_id = None
@@ -1230,10 +1365,13 @@ class CrossfadeAudioEngine:
                         )
                         self._tail_silent_frames = 0
                         self._notify_state()
+                if self._active is None or self.paused:
+                    return SILENCE_BYTES
         else:
             self._tail_silent_frames = 0
         if eof:
             async with self._deck_lock:
+                self._clear_seek_deck_locked()
                 if self._next_deck is not None:
                     self._promote_next_locked()
                     if self._active:
@@ -1244,7 +1382,7 @@ class CrossfadeAudioEngine:
                 self._active = None
                 if old:
                     self._on_finished(old.item)
-                    self._track_task(old.close_nowait())
+                    self._track_reap(old.close_nowait())
                 if self._peek_next() is not None:
                     self._ensure_preload_locked()
                 self._notify_state()

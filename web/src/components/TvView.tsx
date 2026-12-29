@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { Disc3, Headphones, Loader2, Mic2, Minimize2, Volume2 } from "lucide-react";
+import { Disc3, Headphones, Loader2, Maximize2, Mic2, Minimize2, Volume2, WifiOff } from "lucide-react";
 import type { LyricsResponse, RoomMessage, RoomState, Track } from "../types";
 import { api, formatTime } from "../lib/api";
-import { ActiveTransport, PartyAudioReceiver } from "../lib/audioPlayer";
+import { ActiveTransport, PartyAudioReceiver, ScreenWakeLock } from "../lib/audioPlayer";
 import { paletteToStyle, useArtworkTheme } from "../lib/artworkTheme";
 import { PositionStore, usePosition, usePositionStore } from "../lib/position";
 import { TvLyrics } from "./TvLyrics";
@@ -64,13 +64,20 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const [listening, setListening] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [transport, setTransport] = useState<ActiveTransport>("off");
+  const [wsConnected, setWsConnected] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [upNextOverflows, setUpNextOverflows] = useState(false);
   const [showLyrics, setShowLyrics] = useState(true);
-  const [lyrics, setLyrics] = useState<LyricsResponse | null>(null);
+  const [lyricsState, setLyricsState] = useState<{ trackKey: string; data: LyricsResponse } | null>(null);
   const lyricsCacheRef = useRef<Map<string, LyricsResponse>>(new Map());
   const listeningRef = useRef(false);
   const roomRef = useRef<RoomState | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const audioRetryAttemptRef = useRef(0);
   const upNextScrollRef = useRef<HTMLDivElement | null>(null);
+  const wsUpdatedRef = useRef(false);
+  const wakeLockRef = useRef<ScreenWakeLock | null>(null);
   listeningRef.current = listening;
   roomRef.current = room;
 
@@ -80,25 +87,43 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const currentTrackKey = current
     ? `${current.queue_item_id}:${current.track.playback_id || current.track.id}`
     : "";
-  const nextQueued = room?.queue[0] || null;
-  const nextTrackKey = nextQueued
-    ? `${nextQueued.track.playback_id || nextQueued.track.id}:${nextQueued.track.title}`
+  const nextCandidate = room?.queue[0]?.track || room?.fallback?.next_track || null;
+  const nextTrackKey = nextCandidate
+    ? `${nextCandidate.playback_id || nextCandidate.id}:${nextCandidate.title}`
     : "";
 
-  // Prefetch lyrics for the next queued track so crossfade transitions have zero delay
+  // Keep muted TV stage displays awake too
   useEffect(() => {
-    if (!nextQueued) return;
-    const cacheKey = `${nextQueued.track.playback_id || nextQueued.track.id}:${nextQueued.track.title}`;
+    const wl = new ScreenWakeLock();
+    wakeLockRef.current = wl;
+    void wl.acquire();
+    return () => {
+      wl.release();
+      wakeLockRef.current = null;
+    };
+  }, []);
+
+  // Track fullscreen state
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  // Prefetch lyrics for the next queued track OR Auto-DJ next_track so crossfades have zero delay
+  useEffect(() => {
+    if (!nextCandidate) return;
+    const cacheKey = `${nextCandidate.playback_id || nextCandidate.id}:${nextCandidate.title}`;
     if (lyricsCacheRef.current.has(cacheKey)) return;
     const ctrl = new AbortController();
     const videoId =
-      nextQueued.track.playback_source === "ytmusic" ? nextQueued.track.playback_id : null;
+      nextCandidate.playback_source === "ytmusic" ? nextCandidate.playback_id : null;
     api
       .getLyrics(
         {
-          title: nextQueued.track.title,
-          artist: nextQueued.track.artist,
-          duration: nextQueued.track.duration_sec || 0,
+          title: nextCandidate.title,
+          artist: nextCandidate.artist,
+          duration: nextCandidate.duration_sec || 0,
           videoId,
         },
         ctrl.signal
@@ -115,18 +140,18 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
 
   // Fetch synced lyrics whenever the active track changes (instant hit if prefetched)
   useEffect(() => {
-    if (!current) {
-      setLyrics(null);
+    if (!current || !currentTrackKey) {
+      setLyricsState(null);
       return;
     }
     const cacheKey = `${current.track.playback_id || current.track.id}:${current.track.title}`;
     const cached = lyricsCacheRef.current.get(cacheKey);
     if (cached) {
-      setLyrics(cached);
+      setLyricsState({ trackKey: currentTrackKey, data: cached });
       return;
     }
     const ctrl = new AbortController();
-    setLyrics(null);
+    setLyricsState(null);
     const videoId =
       current.track.playback_source === "ytmusic" ? current.track.playback_id : null;
     api
@@ -142,24 +167,40 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
       .then((res) => {
         if (!ctrl.signal.aborted) {
           lyricsCacheRef.current.set(cacheKey, res);
-          setLyrics(res);
+          setLyricsState({ trackKey: currentTrackKey, data: res });
         }
       })
       .catch(() => {
-        if (!ctrl.signal.aborted) setLyrics(null);
+        if (!ctrl.signal.aborted) setLyricsState(null);
       });
     return () => ctrl.abort();
   }, [currentTrackKey]);
 
-  // Auto-scroll Up Next on TV: hold at top 10s -> smoothly scroll down -> pause -> smooth return to top -> repeat
+  // Auto-scroll Up Next on TV using ResizeObserver (no 4s idle polling)
   useEffect(() => {
     const el = upNextScrollRef.current;
-    if (!el) return;
+    if (!el) {
+      setUpNextOverflows(false);
+      return;
+    }
     el.scrollTop = 0;
 
     let cancelled = false;
     let rafId = 0;
     let timerId: ReturnType<typeof setTimeout> | null = null;
+    let running = false;
+
+    const clearTimers = () => {
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      running = false;
+    };
 
     const wait = (ms: number, fn: () => void) => {
       if (cancelled) return;
@@ -182,7 +223,6 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
       const step = (now: number) => {
         if (cancelled) return;
         const p = Math.min(1, (now - t0) / durationMs);
-        // Smooth ease-in-out cubic for gentle TV readability
         const eased = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
         el.scrollTop = start + dist * eased;
         if (p < 1) {
@@ -197,23 +237,21 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
     const runCycle = () => {
       if (cancelled) return;
       const maxScroll = el.scrollHeight - el.clientHeight;
+      setUpNextOverflows(maxScroll > 4);
       if (maxScroll <= 4) {
-        // Nothing overflows yet; check again in a few seconds in case viewport resized
-        wait(4000, runCycle);
+        running = false;
         return;
       }
-      // 1. Hold at top for 10 seconds
+      running = true;
       wait(10000, () => {
         const curMax = el.scrollHeight - el.clientHeight;
         if (curMax <= 4) {
-          runCycle();
+          setUpNextOverflows(false);
+          running = false;
           return;
         }
-        // 2. Smoothly scroll down at ~28 px/sec
         animateScroll(curMax, 28, () => {
-          // 3. Brief 3s hold at bottom so last tracks are readable
           wait(3000, () => {
-            // 4. Smoothly glide back to top, then hold 10s again
             animateScroll(0, 140, runCycle);
           });
         });
@@ -222,37 +260,69 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
 
     runCycle();
 
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            const overflows = el.scrollHeight - el.clientHeight > 4;
+            setUpNextOverflows(overflows);
+            if (!overflows) {
+              clearTimers();
+              el.scrollTop = 0;
+            } else if (!running && !cancelled) {
+              runCycle();
+            }
+          })
+        : null;
+    ro?.observe(el);
+
     return () => {
       cancelled = true;
-      if (timerId) clearTimeout(timerId);
-      if (rafId) cancelAnimationFrame(rafId);
+      clearTimers();
+      ro?.disconnect();
     };
   }, [queueSignature]);
 
   useEffect(() => {
+    wsUpdatedRef.current = false;
     api
       .getRoom(roomCode)
-      .then(showRoom)
-      .catch((err) => setError(err instanceof Error ? err.message : "Room not found"));
+      .then((r) => {
+        // Don't overwrite fresher state received over WebSocket
+        if (!wsUpdatedRef.current) showRoom(r);
+      })
+      .catch((err) => {
+        if (!wsUpdatedRef.current) setError(err instanceof Error ? err.message : "Room not found");
+      });
 
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let attempt = 0;
+    let lastMsgAt = Date.now();
 
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${window.location.host}/ws/${roomCode}?viewer=1&ticks=1`);
       ws.onopen = () => {
+        attempt = 0;
+        lastMsgAt = Date.now();
+        setWsConnected(true);
         pingTimer = setInterval(() => {
+          if (Date.now() - lastMsgAt > 45000) {
+            ws?.close();
+            return;
+          }
           if (ws?.readyState === WebSocket.OPEN) ws.send("ping");
         }, 20000);
       };
       ws.onmessage = (ev) => {
+        lastMsgAt = Date.now();
         if (ev.data === "pong") return;
         try {
           const msg = JSON.parse(ev.data) as RoomMessage;
+          wsUpdatedRef.current = true;
           if ("type" in msg) position.set(msg.position_sec);
           else showRoom(msg);
           setError(null);
@@ -261,19 +331,41 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         }
       };
       ws.onclose = (ev) => {
+        setWsConnected(false);
         if (pingTimer) clearInterval(pingTimer);
         if (closed) return;
         if (ev.code === 4404) {
           setError("This party room has ended.");
           return;
         }
-        retryTimer = setTimeout(connect, 2500);
+        const delay = Math.min(15000, 1500 * Math.pow(1.6, attempt++)) + Math.random() * 500;
+        retryTimer = setTimeout(connect, delay);
       };
     };
+
+    const wakeWs = () => {
+      if (closed || !document || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
+        return;
+      }
+      if (retryTimer) clearTimeout(retryTimer);
+      attempt = 0;
+      connect();
+    };
+    const onOnline = () => {
+      receiverRef.current?.resetTransportCache();
+      wakeWs();
+    };
+    const onVis = () => {
+      if (document.visibilityState === "visible") wakeWs();
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVis);
 
     connect();
     return () => {
       closed = true;
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVis);
       if (retryTimer) clearTimeout(retryTimer);
       if (pingTimer) clearInterval(pingTimer);
       ws?.close();
@@ -285,40 +377,76 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const scheduleTvReconnect = () => {
     if (!listeningRef.current || !roomRef.current) return;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    const attempt = audioRetryAttemptRef.current++;
+    const delayMs = Math.min(10000, 1500 * Math.pow(1.6, attempt));
     retryTimerRef.current = setTimeout(async () => {
+      retryTimerRef.current = null;
       if (!listeningRef.current || !roomRef.current || !receiverRef.current) return;
       try {
         const mode = await receiverRef.current.connect(roomRef.current.stream_endpoints, "auto");
+        audioRetryAttemptRef.current = 0;
         setTransport(mode);
+        setAudioError(null);
       } catch {
         if (listeningRef.current) scheduleTvReconnect();
       }
-    }, 2500);
+    }, delayMs);
   };
 
   const toggleTvAudio = async () => {
     if (!room || !audioRef.current) return;
-    if (!receiverRef.current) {
+    if (!receiverRef.current || !receiverRef.current.isBoundTo(audioRef.current)) {
+      await receiverRef.current?.disconnect();
       receiverRef.current = new PartyAudioReceiver(audioRef.current, scheduleTvReconnect);
     }
     if (listening) {
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      audioRetryAttemptRef.current = 0;
       await receiverRef.current.disconnect();
       setListening(false);
       setTransport("off");
+      setAudioError(null);
       return;
     }
     setConnecting(true);
+    setAudioError(null);
+    audioRetryAttemptRef.current = 0;
     try {
       const mode = await receiverRef.current.connect(room.stream_endpoints, "auto");
       setTransport(mode);
       setListening(true);
-    } catch {
+    } catch (err) {
       setListening(false);
+      setAudioError(err instanceof Error ? err.message : "Could not connect TV audio");
+      setTimeout(() => setAudioError(null), 4500);
     } finally {
       setConnecting(false);
     }
   };
+
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    } else {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    }
+  };
+
+  // TV keyboard / remote shortcuts: Esc exit, L lyrics, M audio, F fullscreen
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === "Escape" && !document.fullscreenElement) onExit();
+      else if (e.key === "l" || e.key === "L") setShowLyrics((v) => !v);
+      else if (e.key === "m" || e.key === "M") void toggleTvAudio();
+      else if (e.key === "f" || e.key === "F") toggleFullscreen();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   if (error) {
     return (
@@ -381,7 +509,11 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
               boxShadow: "0 0 12px var(--acc)",
             }}
           />
-          {room.playback.is_crossfading ? (
+          {!wsConnected ? (
+            <span className="inline-flex items-center gap-1.5 text-rose-300">
+              <WifiOff className="h-3.5 w-3.5" /> Reconnecting
+            </span>
+          ) : room.playback.is_crossfading ? (
             <span className="animate-pulse" style={{ color: "var(--acc)" }}>
               Crossfading
             </span>
@@ -395,13 +527,19 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         </div>
 
         <div className="flex items-center gap-3">
+          {audioError && (
+            <span className="rounded-md bg-rose-500/20 border border-rose-500/35 px-2.5 py-1 text-xs font-medium text-rose-200">
+              {audioError}
+            </span>
+          )}
           <span className="font-mono tabular-nums text-xs tracking-wider text-white/60 uppercase">
             {onlineCount} in room
           </span>
           <button
             onClick={() => setShowLyrics((v) => !v)}
-            title="Toggle Live Lyrics"
-            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold backdrop-blur-md transition opacity-75 hover:opacity-100"
+            title="Toggle Live Lyrics (L)"
+            aria-label="Toggle live lyrics"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold backdrop-blur-md transition opacity-75 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-white"
             style={
               showLyrics
                 ? {
@@ -447,9 +585,18 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
             {listening ? `Audio (${transport.toUpperCase()})` : "TV Audio"}
           </button>
           <button
+            onClick={toggleFullscreen}
+            title="Toggle Fullscreen (F)"
+            aria-label="Toggle fullscreen"
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/6 hover:bg-white/14 px-2.5 py-1.5 text-xs font-semibold text-white/80 backdrop-blur-md transition opacity-70 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-white"
+          >
+            {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </button>
+          <button
             onClick={onExit}
-            title="Exit TV Stage"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/6 hover:bg-white/14 px-2.5 py-1.5 text-xs font-semibold text-white/80 backdrop-blur-md transition opacity-70 hover:opacity-100"
+            title="Exit TV Stage (Esc)"
+            aria-label="Exit TV stage"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/6 hover:bg-white/14 px-2.5 py-1.5 text-xs font-semibold text-white/80 backdrop-blur-md transition opacity-70 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-white"
           >
             <Minimize2 className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Exit</span>
@@ -459,6 +606,8 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
 
       {/* Centered Now Playing Hero (splits cleanly with Live Lyrics when available) */}
       {(() => {
+        const lyrics =
+          lyricsState && lyricsState.trackKey === currentTrackKey ? lyricsState.data : null;
         const hasLyrics = Boolean(
           showLyrics && lyrics?.found && !lyrics.instrumental && lyrics.lines.length > 0
         );
@@ -529,10 +678,12 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                   </div>
 
                   <TvLyrics
+                    key={currentTrackKey}
                     lyrics={lyrics}
                     position={position}
                     durationSec={room.playback.duration_sec || current.track.duration_sec || 0}
                     isPlaying={room.playback.state === "playing"}
+                    transport={transport}
                     getLatencyMs={() => {
                       if (transport === "webrtc") {
                         return receiverRef.current?.getWebRtcLatencyMs() ?? 200;
@@ -646,14 +797,12 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
               ref={upNextScrollRef}
               className="max-h-[152px] overflow-y-hidden pr-1"
               style={{
-                maskImage:
-                  upNext.length > 6
-                    ? "linear-gradient(to bottom, black 0%, black 80%, transparent 100%)"
-                    : undefined,
-                WebkitMaskImage:
-                  upNext.length > 6
-                    ? "linear-gradient(to bottom, black 0%, black 80%, transparent 100%)"
-                    : undefined,
+                maskImage: upNextOverflows
+                  ? "linear-gradient(to bottom, black 0%, black 80%, transparent 100%)"
+                  : undefined,
+                WebkitMaskImage: upNextOverflows
+                  ? "linear-gradient(to bottom, black 0%, black 80%, transparent 100%)"
+                  : undefined,
               }}
             >
               <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5 pb-4">

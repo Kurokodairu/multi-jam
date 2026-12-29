@@ -40,7 +40,11 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
   const [settingFallback, setSettingFallback] = useState(false);
 
   useEffect(() => {
-    localStorage.setItem(SAVED_PLAYLISTS_KEY, JSON.stringify(savedPlaylists));
+    try {
+      localStorage.setItem(SAVED_PLAYLISTS_KEY, JSON.stringify(savedPlaylists));
+    } catch {
+      // ignore storage errors in restricted/private mode
+    }
   }, [savedPlaylists]);
 
   useEffect(() => {
@@ -102,6 +106,7 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
         <div className="flex items-center gap-2.5">
           <button
             onClick={() => setActivePlaylist(null)}
+            aria-label="Back to playlists"
             className="rounded-lg border border-white/12 bg-[#111115] hover:bg-[#19191f] p-2 text-zinc-200"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -137,11 +142,11 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
         </div>
 
         <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#111115] overflow-hidden">
-          {activePlaylist.tracks.map((track) => {
+          {activePlaylist.tracks.map((track, idx) => {
             const busy = addingTrackId === track.id;
             return (
               <div
-                key={`${track.source}:${track.id}`}
+                key={`${track.source}:${track.id}:${idx}`}
                 className={`flex items-center gap-2.5 px-3 py-2 ${track.is_preview_only ? "opacity-45" : ""}`}
               >
                 {track.artwork_url ? (
@@ -202,7 +207,7 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
             value={importUrl}
             onChange={(e) => setImportUrl(e.target.value)}
             placeholder="https://open.spotify.com/playlist/..."
-            className="flex-1 rounded-lg border border-white/15 bg-[#070709] px-3 py-2 text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
+            className="flex-1 rounded-lg border border-white/15 bg-[#070709] px-3 py-2 text-base sm:text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
           />
           <button
             type="submit"
@@ -283,9 +288,13 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
             {spotifyMe?.connected ? (
               <button
                 onClick={async () => {
-                  await api.spotifyLogout();
-                  setSpotifyMe((s) => (s ? { ...s, connected: false, profile: null } : s));
-                  setSpotifyPlaylists([]);
+                  try {
+                    await api.spotifyLogout();
+                    setSpotifyMe((s) => (s ? { ...s, connected: false, profile: null } : s));
+                    setSpotifyPlaylists([]);
+                  } catch (err) {
+                    onError(err instanceof Error ? err.message : "Could not log out of Spotify");
+                  }
                 }}
                 className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-2.5 py-1.5 text-[11px] font-semibold text-white"
               >

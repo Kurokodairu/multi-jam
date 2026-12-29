@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { LyricLine, LyricsResponse } from "../types";
+import type { ActiveTransport } from "../lib/audioPlayer";
 import type { PositionStore } from "../lib/position";
 
 interface Props {
@@ -7,6 +8,7 @@ interface Props {
   position: PositionStore;
   durationSec: number;
   isPlaying: boolean;
+  transport: ActiveTransport;
   getLatencyMs: () => number;
 }
 
@@ -23,7 +25,14 @@ function findActiveLineIndex(lines: LyricLine[], nowMs: number): number {
   return active;
 }
 
-export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyMs }: Props) {
+export function TvLyrics({
+  lyrics,
+  position,
+  durationSec,
+  isPlaying,
+  transport,
+  getLatencyMs,
+}: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
   const getLatencyRef = useRef(getLatencyMs);
@@ -33,7 +42,7 @@ export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyM
   const isPlain = lyrics.sync_type === "plain";
   const wordSync = lyrics.sync_type === "word";
 
-  // Smooth drift-corrected playback clock + low-pass filtered latency (lives in refs -> zero unnecessary re-renders)
+  // Smooth drift-corrected playback clock + low-pass filtered latency (refs avoid unnecessary re-renders)
   const serverSecRef = useRef<number>(position.get());
   const serverAtRef = useRef<number>(performance.now());
   const smoothMsRef = useRef<number>(position.get() * 1000);
@@ -48,6 +57,27 @@ export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyM
   // Smooth damped scroll target
   const targetScrollRef = useRef<number>(0);
   const currentScrollRef = useRef<number>(0);
+  const wakeLoopRef = useRef<(() => void) | null>(null);
+
+  // Truncate stale line refs when switching to shorter lyrics
+  useEffect(() => {
+    lineRefs.current.length = lyrics.lines.length;
+  }, [lyrics]);
+
+  // Snap latency immediately when user toggles TV Audio transport (avoids 8-10s filter freeze)
+  useEffect(() => {
+    const nextLat = getLatencyRef.current();
+    smoothLatencyRef.current = nextLat;
+    const nextDisplay = Math.max(0, smoothMsRef.current - nextLat);
+    displayMsRef.current = nextDisplay;
+    if (isSynced) {
+      const nextIdx = findActiveLineIndex(lyrics.lines, nextDisplay);
+      activeIdxRef.current = nextIdx;
+      setActiveIdx(nextIdx);
+      if (wordSync) setWordClockMs(nextDisplay);
+    }
+    wakeLoopRef.current?.();
+  }, [transport, isSynced, wordSync, lyrics]);
 
   const syncLineState = (nextDisplay: number) => {
     if (isSynced) {
@@ -75,6 +105,7 @@ export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyM
         const nextDisplay = Math.max(0, incomingMs - smoothLatencyRef.current);
         displayMsRef.current = nextDisplay;
         syncLineState(nextDisplay);
+        wakeLoopRef.current?.();
       }
     };
     sync();
@@ -95,16 +126,20 @@ export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyM
     targetScrollRef.current = 0;
     currentScrollRef.current = 0;
     if (containerRef.current) containerRef.current.scrollTop = 0;
+    wakeLoopRef.current?.();
   }, [lyrics, position, isSynced, wordSync]);
 
-  // Single lightweight RAF loop: 0 React renders/sec on plain, ~0.3/sec on line-synced, ~30fps on word-synced
+  // On-demand RAF loop: pauses completely when not playing and scroll has settled
   useEffect(() => {
     if (!isSynced && !isPlain) return;
     let rafId = 0;
+    let stopped = false;
     let lastFrame = performance.now();
     let lastWordRender = 0;
 
     const frame = (now: number) => {
+      rafId = 0;
+      if (stopped) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - lastFrame) / 1000));
       lastFrame = now;
 
@@ -144,6 +179,7 @@ export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyM
         }
       }
 
+      let scrollMoving = false;
       const container = containerRef.current;
       if (container) {
         if (isPlain && durationSec > 10) {
@@ -158,31 +194,52 @@ export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyM
           const factor = 1 - Math.exp(-5.0 * dt);
           currentScrollRef.current += diff * factor;
           container.scrollTop = currentScrollRef.current;
+          scrollMoving = true;
         }
       }
 
+      if (isPlaying || scrollMoving) {
+        rafId = requestAnimationFrame(frame);
+      }
+    };
+
+    const start = () => {
+      if (stopped || rafId) return;
+      lastFrame = performance.now();
       rafId = requestAnimationFrame(frame);
     };
 
-    rafId = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(rafId);
+    wakeLoopRef.current = start;
+    start();
+
+    return () => {
+      stopped = true;
+      wakeLoopRef.current = null;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   }, [isSynced, isPlain, wordSync, isPlaying, durationSec, lyrics]);
 
-  // Update scroll target whenever the active line changes (synced lyrics)
+  // Update scroll target whenever the active line changes (including scrolling back to 0 when activeIdx < 0)
   useEffect(() => {
-    if (!isSynced || activeIdx < 0) return;
+    if (!isSynced) return;
+    if (activeIdx < 0) {
+      targetScrollRef.current = 0;
+      wakeLoopRef.current?.();
+      return;
+    }
     const container = containerRef.current;
     const el = lineRefs.current[activeIdx];
     if (!container || !el) return;
     const target = el.offsetTop - container.clientHeight * 0.38 + el.clientHeight / 2;
     targetScrollRef.current = Math.max(0, target);
+    wakeLoopRef.current?.();
   }, [activeIdx, isSynced]);
 
   return (
     <div className="relative flex flex-col min-w-0">
       <div
         ref={containerRef}
-        className="relative h-64 sm:h-72 lg:h-[28rem] xl:h-[32rem] overflow-y-auto overflow-x-hidden no-scrollbar pl-2 pr-5 py-24 space-y-5 lg:space-y-6"
+        className="relative h-64 sm:h-72 lg:h-[26rem] xl:h-[30rem] max-h-[48vh] overflow-y-auto overflow-x-hidden no-scrollbar pl-2 pr-5 py-20 space-y-5 lg:space-y-6"
         style={{
           maskImage: "linear-gradient(180deg, transparent 0%, black 18%, black 78%, transparent 100%)",
           WebkitMaskImage: "linear-gradient(180deg, transparent 0%, black 18%, black 78%, transparent 100%)",
@@ -208,7 +265,9 @@ export function TvLyrics({ lyrics, position, durationSec, isPlaying, getLatencyM
               ref={(node) => {
                 lineRefs.current[i] = node;
               }}
-              className="text-2xl sm:text-3xl lg:text-3xl xl:text-4xl font-extrabold leading-snug tracking-tight origin-left will-change-transform break-words"
+              className={`text-2xl sm:text-3xl lg:text-3xl xl:text-4xl font-extrabold leading-snug tracking-tight origin-left break-words ${
+                dist <= 2 ? "will-change-transform" : ""
+              }`}
               style={{
                 opacity,
                 transform: isActive ? "scale(1)" : "scale(0.94)",

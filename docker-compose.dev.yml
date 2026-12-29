@@ -1,0 +1,28 @@
+# Local dev sidecars for full prod parity (WebRTC/WHEP, LL-HLS, and YouTube PO tokens).
+# Run: docker compose -f docker-compose.dev.yml up -d
+# Then run backend with:
+#   cd server && ENABLE_MEDIAMTX=true POT_PROVIDER_URL=http://127.0.0.1:4416 \
+#     MEDIAMTX_RTSP_URL=rtsp://127.0.0.1:8554 MEDIAMTX_HLS_URL=http://127.0.0.1:8888 \
+#     MEDIAMTX_WEBRTC_URL=http://127.0.0.1:8889 .venv/bin/uvicorn app.main:app --reload --port 8080
+# And frontend with: cd web && npm run dev
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:1.23.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8554:8554"
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:8189:8189/udp"
+      - "127.0.0.1:8189:8189/tcp"
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    environment:
+      - MTX_WEBRTCADDITIONALHOSTS=127.0.0.1
+
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:4416:4416"

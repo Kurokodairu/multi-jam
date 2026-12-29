@@ -13,6 +13,7 @@ services:
       labels:
         app: dj-site
     container_name: dj-site-app
+    init: true
     labels:
       # Built by deploy.sh, not published anywhere, so there is nothing to auto-update
       com.centurylinklabs.watchtower.enable: "false"
@@ -40,6 +41,8 @@ services:
   mediamtx:
     image: bluenviron/mediamtx:1.23.0
     container_name: dj-site-mediamtx
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
     restart: unless-stopped
     logging: *default-logging
     ports:
@@ -53,6 +56,9 @@ services:
   bgutil-provider:
     image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     container_name: dj-site-bgutil
+    labels:
+      # Must stay pinned to match bgutil-ytdlp-pot-provider in server/pyproject.toml
+      com.centurylinklabs.watchtower.enable: "false"
     restart: unless-stopped
     logging: *default-logging
     init: true

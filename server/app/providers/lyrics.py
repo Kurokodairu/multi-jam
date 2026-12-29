@@ -5,6 +5,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from typing import Any
 
 import httpx
@@ -19,6 +20,7 @@ _LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
 
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _LRC_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LRC_OFFSET_RE = re.compile(r"\[offset:\s*([+-]?\d+)\s*\]", re.IGNORECASE)
 _CLEAN_SUFFIX_RE = re.compile(
     r"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|"
     r"lyrics?|audio|visualizer|hd|hq|4k|explicit|clean)[\)\]]",
@@ -37,11 +39,27 @@ def _clean_title(title: str) -> str:
     return " ".join(s.split()).strip()
 
 
-def _clean_artist(artist: str) -> str:
+def _strip_topic(artist: str) -> str:
     s = re.sub(r"\s*-\s*Topic$", "", artist or "", flags=re.IGNORECASE)
-    # Use primary artist if comma/ampersand separated for fallback search
+    return " ".join(s.split()).strip()
+
+
+def _clean_artist(artist: str) -> str:
+    """Return primary artist only as a secondary fallback (preserves bands when called after _strip_topic)."""
+    s = _strip_topic(artist)
     s = re.split(r"\s*(?:,|&| x | feat\.? | ft\.? )\s*", s, maxsplit=1, flags=re.IGNORECASE)[0]
     return " ".join(s.split()).strip()
+
+
+def _artist_candidates(artist: str) -> list[str]:
+    """Try full artist name first (keeps 'Earth, Wind & Fire', 'Tyler, The Creator'), then primary artist."""
+    full = _strip_topic(artist)
+    if not full:
+        return []
+    primary = _clean_artist(artist)
+    if primary and primary.lower() != full.lower():
+        return [full, primary]
+    return [full]
 
 
 def parse_ttml_time_ms(raw: str | None) -> int | None:
@@ -115,24 +133,45 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
 
         words: list[LyricWord] = []
         raw_parts: list[str] = []
-        if elem.text and elem.text.strip():
-            raw_parts.append(elem.text)
 
-        for child in elem:
-            if _local_tag(child.tag) != "span":
-                continue
-            role = _ttm_role(child)
+        def _walk_span(node: ET.Element, inherit_begin: int | None, inherit_end: int | None) -> None:
+            role = _ttm_role(node)
             if role in ("x-roman", "x-translation", "x-bg"):
-                continue
+                return
+            w_begin = parse_ttml_time_ms(node.attrib.get("begin"))
+            w_end = parse_ttml_time_ms(node.attrib.get("end"))
+            if w_begin is None:
+                w_begin = inherit_begin
+            if w_end is None:
+                w_end = inherit_end
 
-            span_text = "".join(child.itertext())
-            tail = child.tail or ""
-            w_begin = parse_ttml_time_ms(child.attrib.get("begin"))
-            w_end = parse_ttml_time_ms(child.attrib.get("end"))
+            child_spans = [c for c in node if _local_tag(c.tag) == "span"]
+            if child_spans:
+                if node.text and node.text.strip():
+                    raw_parts.append(node.text)
+                    if w_begin is not None:
+                        words.append(
+                            LyricWord(
+                                text=node.text,
+                                start_ms=w_begin,
+                                end_ms=w_end if (w_end is not None and w_end >= w_begin) else w_begin + 250,
+                            )
+                        )
+                for c in child_spans:
+                    _walk_span(c, w_begin, w_end)
+                    tail = c.tail or ""
+                    if tail.strip():
+                        raw_parts.append(tail)
+                        if words:
+                            words[-1] = words[-1].model_copy(update={"text": words[-1].text + tail})
+                    elif tail and tail[0].isspace() and words and not words[-1].text.endswith(" "):
+                        words[-1] = words[-1].model_copy(update={"text": words[-1].text + " "})
+                return
 
-            # Preserve trailing space if there's whitespace after this span
-            piece = span_text + (" " if tail and tail[0].isspace() else "")
-            if piece.strip():
+            text = node.text or ""
+            tail = node.tail or ""
+            if text.strip():
+                piece = text + (" " if tail and tail[0].isspace() else "")
                 raw_parts.append(piece)
                 if w_begin is not None:
                     words.append(
@@ -142,6 +181,23 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
                             end_ms=w_end if (w_end is not None and w_end >= w_begin) else w_begin + 250,
                         )
                     )
+
+        if elem.text and elem.text.strip():
+            raw_parts.append(elem.text)
+
+        for child in elem:
+            if _local_tag(child.tag) != "span":
+                continue
+            if _ttm_role(child) in ("x-roman", "x-translation", "x-bg"):
+                continue
+            _walk_span(child, None, None)
+            tail = child.tail or ""
+            if tail.strip():
+                raw_parts.append(tail)
+                if words:
+                    words[-1] = words[-1].model_copy(update={"text": words[-1].text + tail})
+            elif tail and tail[0].isspace() and words and not words[-1].text.endswith(" "):
+                words[-1] = words[-1].model_copy(update={"text": words[-1].text + " "})
 
         full_text = " ".join("".join(raw_parts).split()).strip()
         if not full_text:
@@ -177,7 +233,17 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
 
 
 def parse_lrc(lrc_text: str, source: str = "lrclib") -> LyricsResponse | None:
-    """Parse standard [mm:ss.xx] LRC lyrics (including multi-timestamp chorus lines)."""
+    """Parse standard [mm:ss.xx] LRC lyrics (including multi-timestamp chorus lines and [offset:ms])."""
+    offset_ms = 0
+    for raw_line in lrc_text.splitlines():
+        om = _LRC_OFFSET_RE.search(raw_line)
+        if om:
+            try:
+                offset_ms = int(om.group(1))
+            except ValueError:
+                pass
+            break
+
     lines: list[LyricLine] = []
     for raw_line in lrc_text.splitlines():
         raw_line = raw_line.strip()
@@ -199,7 +265,7 @@ def parse_lrc(lrc_text: str, source: str = "lrclib") -> LyricsResponse | None:
                 ms = int(frac) * 10
             else:
                 ms = int(frac[:3])
-            start_ms = (mins * 60 + secs) * 1000 + ms
+            start_ms = max(0, (mins * 60 + secs) * 1000 + ms + offset_ms)
             lines.append(LyricLine(text=text, start_ms=start_ms))
 
     if not lines:
@@ -237,8 +303,8 @@ class LyricsProvider:
 
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
-        self._cache: dict[tuple[str, str, str, int], tuple[float, LyricsResponse]] = {}
-        self._inflight: dict[tuple[str, str, str, int], asyncio.Task[LyricsResponse]] = {}
+        self._cache: OrderedDict[tuple[str, str, str, int], tuple[float, LyricsResponse]] = OrderedDict()
+        self._inflight: dict[tuple[str, str, str, int], asyncio.Task[tuple[LyricsResponse, bool]]] = {}
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -272,21 +338,28 @@ class LyricsProvider:
         dur_bucket = int(round(max(0.0, duration_sec) / 5.0))
         key = (clean_vid, norm_title, norm_artist, dur_bucket)
 
-        now = time.time()
+        now = time.monotonic()
         cached = self._cache.get(key)
-        if cached and cached[0] > now:
-            return cached[1]
+        if cached:
+            if cached[0] > now:
+                self._cache.move_to_end(key)
+                return cached[1]
+            self._cache.pop(key, None)
 
         existing_task = self._inflight.get(key)
         if existing_task:
-            return await existing_task
+            # Shield so one disconnecting client never cancels the shared upstream fetch
+            res, _ = await asyncio.shield(existing_task)
+            return res
 
         task = asyncio.create_task(self._fetch_and_cache(key, title.strip(), artist.strip(), duration_sec, clean_vid))
         self._inflight[key] = task
         try:
-            return await task
+            res, _ = await asyncio.shield(task)
+            return res
         finally:
-            self._inflight.pop(key, None)
+            if task.done() and self._inflight.get(key) is task:
+                self._inflight.pop(key, None)
 
     async def _fetch_and_cache(
         self,
@@ -295,13 +368,18 @@ class LyricsProvider:
         artist: str,
         duration_sec: float,
         video_id: str,
-    ) -> LyricsResponse:
-        result = await self._fetch_uncached(title, artist, duration_sec, video_id)
-        ttl = _CACHE_HIT_TTL_SEC if result.found else _CACHE_MISS_TTL_SEC
-        if len(self._cache) >= _CACHE_MAX_ENTRIES:
-            self._cache.pop(next(iter(self._cache)))
-        self._cache[key] = (time.time() + ttl, result)
-        return result
+    ) -> tuple[LyricsResponse, bool]:
+        try:
+            result, had_error = await self._fetch_uncached(title, artist, duration_sec, video_id)
+            if result.found or not had_error:
+                ttl = _CACHE_HIT_TTL_SEC if result.found else _CACHE_MISS_TTL_SEC
+                self._cache[key] = (time.monotonic() + ttl, result)
+                self._cache.move_to_end(key)
+                while len(self._cache) > _CACHE_MAX_ENTRIES:
+                    self._cache.popitem(last=False)
+            return result, had_error
+        finally:
+            self._inflight.pop(key, None)
 
     async def _fetch_uncached(
         self,
@@ -309,21 +387,21 @@ class LyricsProvider:
         artist: str,
         duration_sec: float,
         video_id: str,
-    ) -> LyricsResponse:
+    ) -> tuple[LyricsResponse, bool]:
         # 1. Try Unison first for word/syllable-synced TTML
-        unison_res = await self._fetch_unison(title, artist, duration_sec, video_id)
+        unison_res, unison_err = await self._fetch_unison(title, artist, duration_sec, video_id)
         if unison_res and unison_res.found and unison_res.sync_type in ("word", "line"):
-            return unison_res
+            return unison_res, False
 
         # 2. Try LRCLIB (exact match then search) for line-synced LRC / instrumental / plain
-        lrc_res = await self._fetch_lrclib(title, artist, duration_sec)
+        lrc_res, lrc_err = await self._fetch_lrclib(title, artist, duration_sec)
         if lrc_res and lrc_res.found:
-            return lrc_res
+            return lrc_res, False
 
         if unison_res and unison_res.found:
-            return unison_res
+            return unison_res, False
 
-        return LyricsResponse()
+        return LyricsResponse(), (unison_err or lrc_err)
 
     async def _fetch_unison(
         self,
@@ -331,104 +409,121 @@ class LyricsProvider:
         artist: str,
         duration_sec: float,
         video_id: str,
-    ) -> LyricsResponse | None:
-        params: dict[str, str] = {}
-        if video_id:
-            params["v"] = video_id
+    ) -> tuple[LyricsResponse | None, bool]:
         clean_t = _clean_title(title) or title
-        clean_a = _clean_artist(artist) or artist
-        if clean_t and clean_a:
-            params["song"] = clean_t
-            params["artist"] = clean_a
-        if not params:
-            return None
+        artists = _artist_candidates(artist) or [""]
+        had_error = False
 
-        try:
-            resp = await self._http().get(_UNISON_URL, params=params)
-            if resp.status_code != 200:
-                return None
-            payload = resp.json()
-            if not isinstance(payload, dict) or not payload.get("success"):
-                return None
-            data = payload.get("data")
-            if not isinstance(data, dict):
-                return None
-            raw = data.get("lyrics")
-            if not isinstance(raw, str) or not raw.strip():
-                return None
-            stripped = raw.strip()
-            if stripped.startswith("<"):
-                return parse_ttml(stripped, duration_sec=duration_sec)
-            lrc = parse_lrc(stripped, source="unison")
-            if lrc:
-                return lrc
-            return parse_plain(stripped, source="unison")
-        except Exception as exc:
-            logger.debug("Unison lyrics lookup failed: %s", exc)
-            return None
+        for clean_a in artists:
+            params: dict[str, str] = {}
+            if video_id:
+                params["v"] = video_id
+            if clean_t and clean_a:
+                params["song"] = clean_t
+                params["artist"] = clean_a
+            if not params:
+                continue
+            try:
+                resp = await self._http().get(_UNISON_URL, params=params)
+                if resp.status_code >= 500 or resp.status_code == 429:
+                    had_error = True
+                    continue
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                if not isinstance(payload, dict) or not payload.get("success"):
+                    continue
+                data = payload.get("data")
+                if not isinstance(data, dict):
+                    continue
+                raw = data.get("lyrics")
+                if not isinstance(raw, str) or not raw.strip():
+                    continue
+                stripped = raw.strip()
+                if stripped.startswith("<"):
+                    parsed = parse_ttml(stripped, duration_sec=duration_sec)
+                else:
+                    parsed = parse_lrc(stripped, source="unison") or parse_plain(stripped, source="unison")
+                if parsed:
+                    return parsed, False
+            except Exception as exc:
+                had_error = True
+                logger.debug("Unison lyrics lookup failed: %s", exc)
+        return None, had_error
 
     async def _fetch_lrclib(
         self,
         title: str,
         artist: str,
         duration_sec: float,
-    ) -> LyricsResponse | None:
+    ) -> tuple[LyricsResponse | None, bool]:
         clean_t = _clean_title(title) or title
-        clean_a = _clean_artist(artist) or artist
+        artists = _artist_candidates(artist) or [""]
+        had_error = False
 
-        # 2a. Exact /api/get when artist & duration are available
-        if clean_t and clean_a:
+        # 2a. Exact /api/get (try full band name first, then primary artist)
+        for clean_a in artists:
+            if not (clean_t and clean_a):
+                continue
             params: dict[str, Any] = {"track_name": clean_t, "artist_name": clean_a}
             if duration_sec > 5:
                 params["duration"] = int(round(duration_sec))
             try:
                 resp = await self._http().get(_LRCLIB_GET_URL, params=params)
-                if resp.status_code == 200:
+                if resp.status_code >= 500 or resp.status_code == 429:
+                    had_error = True
+                elif resp.status_code == 200:
                     parsed = self._parse_lrclib_item(resp.json())
                     if parsed and parsed.found:
-                        return parsed
+                        return parsed, False
             except Exception as exc:
+                had_error = True
                 logger.debug("LRCLIB /get failed: %s", exc)
 
         # 2b. Fallback /api/search
-        try:
-            search_params: dict[str, str] = {"track_name": clean_t}
-            if clean_a:
-                search_params["artist_name"] = clean_a
-            resp = await self._http().get(_LRCLIB_SEARCH_URL, params=search_params)
-            if resp.status_code != 200:
-                return None
-            items = resp.json()
-            if not isinstance(items, list) or not items:
-                return None
-
-            best_synced: dict[str, Any] | None = None
-            best_plain: dict[str, Any] | None = None
-            best_synced_diff = 9999.0
-            best_plain_diff = 9999.0
-
-            for item in items:
-                if not isinstance(item, dict):
+        for clean_a in artists:
+            try:
+                search_params: dict[str, str] = {"track_name": clean_t}
+                if clean_a:
+                    search_params["artist_name"] = clean_a
+                resp = await self._http().get(_LRCLIB_SEARCH_URL, params=search_params)
+                if resp.status_code >= 500 or resp.status_code == 429:
+                    had_error = True
                     continue
-                item_dur = float(item.get("duration") or 0.0)
-                diff = abs(item_dur - duration_sec) if (duration_sec > 15 and item_dur > 0) else 0.0
-                if duration_sec > 15 and item_dur > 0 and diff > 15.0:
+                if resp.status_code != 200:
                     continue
-                if item.get("syncedLyrics"):
-                    if diff < best_synced_diff:
-                        best_synced = item
-                        best_synced_diff = diff
-                elif item.get("instrumental") or item.get("plainLyrics"):
-                    if diff < best_plain_diff:
-                        best_plain = item
-                        best_plain_diff = diff
+                items = resp.json()
+                if not isinstance(items, list) or not items:
+                    continue
 
-            chosen = best_synced or best_plain
-            if chosen:
-                return self._parse_lrclib_item(chosen)
-        except Exception as exc:
-            logger.debug("LRCLIB /search failed: %s", exc)
-        return None
+                best_synced: dict[str, Any] | None = None
+                best_plain: dict[str, Any] | None = None
+                best_synced_diff = 9999.0
+                best_plain_diff = 9999.0
+
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    item_dur = float(item.get("duration") or 0.0)
+                    diff = abs(item_dur - duration_sec) if (duration_sec > 15 and item_dur > 0) else 0.0
+                    if duration_sec > 15 and item_dur > 0 and diff > 15.0:
+                        continue
+                    if item.get("syncedLyrics"):
+                        if diff < best_synced_diff:
+                            best_synced = item
+                            best_synced_diff = diff
+                    elif item.get("instrumental") or item.get("plainLyrics"):
+                        if diff < best_plain_diff:
+                            best_plain = item
+                            best_plain_diff = diff
+
+                chosen = best_synced or best_plain
+                if chosen:
+                    return self._parse_lrclib_item(chosen), False
+            except Exception as exc:
+                had_error = True
+                logger.debug("LRCLIB /search failed: %s", exc)
+        return None, had_error
 
     @staticmethod
     def _parse_lrclib_item(item: Any) -> LyricsResponse | None:

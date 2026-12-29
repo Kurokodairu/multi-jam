@@ -11,35 +11,71 @@ interface Props {
 
 export function ConfirmMatchModal({ resolve, onConfirm, onClose }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const previewSeqRef = useRef(0);
   const [previewKey, setPreviewKey] = useState<string | null>(null);
 
+  const releasePreview = () => {
+    ++previewSeqRef.current;
+    const el = audioRef.current;
+    if (el) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    }
+  };
+
   useEffect(() => {
-    return () => {
-      audioRef.current?.pause();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
     };
-  }, []);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      releasePreview();
+    };
+  }, [onClose]);
 
   const togglePreview = (cand: Track) => {
     const key = `${cand.source}:${cand.id}`;
     if (previewKey === key) {
-      audioRef.current?.pause();
+      releasePreview();
       setPreviewKey(null);
       return;
     }
+    const seq = ++previewSeqRef.current;
     if (!audioRef.current) {
       audioRef.current = new Audio();
-      audioRef.current.onended = () => setPreviewKey(null);
+      audioRef.current.onended = () => {
+        if (previewSeqRef.current === seq) setPreviewKey(null);
+      };
+    } else {
+      audioRef.current.onended = () => {
+        if (previewSeqRef.current === seq) setPreviewKey(null);
+      };
     }
     const src = cand.playback_source || (cand.source === "soundcloud" ? "soundcloud" : "ytmusic");
     const id = cand.playback_id || cand.id;
     audioRef.current.src = `/api/preview?source=${encodeURIComponent(src)}&id=${encodeURIComponent(id)}`;
-    audioRef.current.play().catch(() => setPreviewKey(null));
     setPreviewKey(key);
+    audioRef.current.play().catch(() => {
+      // Ignore AbortError from switching previews quickly
+      if (previewSeqRef.current === seq) setPreviewKey(null);
+    });
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-3">
-      <div className="w-full max-w-md rounded-2xl border border-white/12 bg-[#111115] shadow-2xl overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-3"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Confirm exact track"
+        className="w-full max-w-md rounded-2xl border border-white/12 bg-[#111115] shadow-2xl overflow-hidden"
+      >
         <div className="flex items-start justify-between gap-3 border-b border-white/8 p-4">
           <div className="flex items-start gap-2.5">
             <div className="rounded-lg bg-amber-500/15 p-2 text-amber-400">
@@ -54,7 +90,8 @@ export function ConfirmMatchModal({ resolve, onConfirm, onClose }: Props) {
           </div>
           <button
             onClick={onClose}
-            className="rounded-lg p-1.5 text-[#92929e] hover:bg-white/8 hover:text-white"
+            aria-label="Close dialog"
+            className="rounded-lg p-2 text-[#92929e] hover:bg-white/8 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -91,6 +128,7 @@ export function ConfirmMatchModal({ resolve, onConfirm, onClose }: Props) {
                 <button
                   onClick={() => togglePreview(cand)}
                   title="Preview 15s"
+                  aria-label={isPlaying ? `Stop preview of ${cand.title}` : `Preview 15 seconds of ${cand.title}`}
                   className="relative h-11 w-11 shrink-0 rounded-md overflow-hidden bg-[#19191f] flex items-center justify-center group"
                 >
                   {cand.artwork_url && (
@@ -124,7 +162,7 @@ export function ConfirmMatchModal({ resolve, onConfirm, onClose }: Props) {
                 </div>
                 <button
                   onClick={() => {
-                    audioRef.current?.pause();
+                    releasePreview();
                     onConfirm(cand);
                   }}
                   className="shrink-0 inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-bold theme-transition"

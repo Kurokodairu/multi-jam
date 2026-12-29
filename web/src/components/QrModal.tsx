@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { Check, Copy, Crown, Users, X } from "lucide-react";
 import type { RoomState } from "../types";
@@ -12,29 +12,79 @@ interface Props {
   onClose: () => void;
 }
 
+function legacyCopyText(text: string): boolean {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function QrModal({ room, memberId, isHost, onTransferHost, onClaimHost, onClose }: Props) {
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const joinUrl = `${window.location.origin}/?room=${room.room_code}`;
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   const copyLink = async () => {
+    let ok = false;
     try {
-      await navigator.clipboard.writeText(joinUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(joinUrl);
+        ok = true;
+      } else {
+        ok = legacyCopyText(joinUrl);
+      }
     } catch {
-      // ignore
+      ok = legacyCopyText(joinUrl);
     }
+    setCopied(ok);
+    setCopyFailed(!ok);
+    setTimeout(() => {
+      setCopied(false);
+      setCopyFailed(false);
+    }, 1800);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-      <div className="w-full max-w-sm rounded-2xl border border-white/12 bg-[#111115] p-5 shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Invite friends"
+        className="w-full max-w-sm rounded-2xl border border-white/12 bg-[#111115] p-5 shadow-2xl"
+      >
         <div className="flex items-center justify-between mb-4">
           <div>
             <h3 className="text-base font-bold text-white">Invite Friends</h3>
             <p className="text-[11px] text-[#92929e]">Scan to join & queue from any phone</p>
           </div>
-          <button onClick={onClose} className="rounded-lg p-1.5 text-[#92929e] hover:bg-white/8 hover:text-white">
+          <button
+            onClick={onClose}
+            aria-label="Close invite dialog"
+            className="rounded-lg p-2 text-[#92929e] hover:bg-white/8 hover:text-white"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -52,7 +102,7 @@ export function QrModal({ room, memberId, isHost, onTransferHost, onClaimHost, o
           className="w-full mb-4 flex items-center justify-center gap-2 rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] py-2 text-xs font-semibold text-white"
         >
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-          {copied ? "Copied Join Link" : joinUrl}
+          {copied ? "Copied Join Link" : copyFailed ? "Select URL manually" : joinUrl}
         </button>
 
         <div className="border-t border-white/8 pt-3.5">

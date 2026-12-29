@@ -1,16 +1,27 @@
 {
-  "name": "DJ Site — Party Queue",
-  "short_name": "DJ Site",
+  "name": "Multi-Jam — Party Queue",
+  "short_name": "Multi-Jam",
   "description": "Cross-platform party queue & crossfade player for Spotify, YouTube Music, and SoundCloud",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#09090b",
-  "theme_color": "#09090b",
+  "background_color": "#060608",
+  "theme_color": "#060608",
   "icons": [
     {
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
       "purpose": "any maskable"
     }
   ]

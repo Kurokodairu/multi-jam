@@ -17,22 +17,22 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("DJ Site UI error:", error, info);
+    console.error("Multi-Jam UI error:", error, info);
   }
 
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-6">
-          <div className="max-w-sm w-full rounded-2xl border border-zinc-800 bg-zinc-900 p-6 text-center space-y-4">
+        <div className="min-h-screen bg-[#060608] text-[#f5f5f7] flex items-center justify-center p-6">
+          <div className="max-w-sm w-full rounded-2xl border border-white/12 bg-[#111115] p-6 text-center space-y-4">
             <h2 className="text-lg font-bold">Something hiccuped</h2>
-            <p className="text-xs text-zinc-400">
+            <p className="text-xs text-[#92929e]">
               Your party room and music on the server are still running safely. Tap reload to reconnect.
             </p>
             <p className="text-[11px] font-mono text-rose-400 break-words">{this.state.message}</p>
             <button
               onClick={() => window.location.reload()}
-              className="w-full rounded-xl bg-violet-600 hover:bg-violet-500 py-2.5 text-sm font-semibold text-white"
+              className="w-full rounded-xl bg-white hover:bg-zinc-200 py-2.5 text-sm font-bold text-[#070709] transition"
             >
               Reload Party App
             </button>

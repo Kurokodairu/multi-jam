@@ -277,6 +277,13 @@ class SoundCloudProvider:
                     "https://api-v2.soundcloud.com/resolve",
                     params={"url": clean_url, "client_id": cid},
                 )
+                if resp.status_code in (401, 403):
+                    cid = await self._get_client_id(force_refresh=True)
+                    if cid:
+                        resp = await self._http().get(
+                            "https://api-v2.soundcloud.com/resolve",
+                            params={"url": clean_url, "client_id": cid},
+                        )
                 if resp.status_code == 200:
                     data = resp.json()
                     if data.get("kind") == "track":
@@ -325,6 +332,13 @@ class SoundCloudProvider:
                     "https://api-v2.soundcloud.com/resolve",
                     params={"url": clean_url, "client_id": cid},
                 )
+                if resp.status_code in (401, 403):
+                    cid = await self._get_client_id(force_refresh=True)
+                    if cid:
+                        resp = await http.get(
+                            "https://api-v2.soundcloud.com/resolve",
+                            params={"url": clean_url, "client_id": cid},
+                        )
                 if resp.status_code == 200:
                     data = resp.json()
                     if data.get("kind") == "playlist":

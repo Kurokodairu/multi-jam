@@ -2,8 +2,15 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+_ROOT_ENV = str(Path(__file__).resolve().parents[2] / ".env")
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=(".env", _ROOT_ENV),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     app_port: int = 8080
     public_url: str = "http://localhost:8080"
@@ -23,6 +30,7 @@ class Settings(BaseSettings):
     target_lufs: float = -14.0
 
     audio_cache_dir: str = "./data/cache"
+    audio_cache_max_mb: int = 500
     data_dir: str = "./data"
     static_dir: str = "../web/dist"
 

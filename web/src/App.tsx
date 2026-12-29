@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   CheckCircle2,
@@ -27,15 +27,25 @@ import {
   ActiveTransport,
   AudioTransport,
   PartyAudioReceiver,
+  clearMediaSession,
   updateMediaSession,
 } from "./lib/audioPlayer";
 import { paletteToStyle, useArtworkTheme } from "./lib/artworkTheme";
-import { ConfirmMatchModal } from "./components/ConfirmMatchModal";
-import { QrModal } from "./components/QrModal";
-import { PlaylistsPanel } from "./components/PlaylistsPanel";
 import { PlaybackProgress } from "./components/PlaybackProgress";
 import { usePositionStore } from "./lib/position";
-import { TvView } from "./components/TvView";
+
+const ConfirmMatchModal = lazy(() =>
+  import("./components/ConfirmMatchModal").then((m) => ({ default: m.ConfirmMatchModal }))
+);
+const QrModal = lazy(() =>
+  import("./components/QrModal").then((m) => ({ default: m.QrModal }))
+);
+const PlaylistsPanel = lazy(() =>
+  import("./components/PlaylistsPanel").then((m) => ({ default: m.PlaylistsPanel }))
+);
+const TvView = lazy(() =>
+  import("./components/TvView").then((m) => ({ default: m.TvView }))
+);
 
 interface StoredSession {
   memberId: string;
@@ -83,13 +93,20 @@ function sourceLabel(source: Track["source"]): string {
 }
 
 export function App() {
-  const [nickname, setNickname] = useState(() => localStorage.getItem("dj_nickname_v1") || "");
-  const [joinCode, setJoinCode] = useState(() => {
-    const params = new URLSearchParams(window.location.search);
-    return (params.get("room") || "").toUpperCase();
+  const [nickname, setNickname] = useState(() => {
+    try {
+      return localStorage.getItem("dj_nickname_v1") || "";
+    } catch {
+      return "";
+    }
   });
+  const [initialUrlRoom] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get("room") || "").trim().toUpperCase();
+  });
+  const [joinCode, setJoinCode] = useState(initialUrlRoom);
   // Keep lobby layout stable while typing/deleting so the room code input never unmounts and closes mobile keyboards
-  const [joinFirst] = useState(() => Boolean(new URLSearchParams(window.location.search).get("room")));
+  const [joinFirst] = useState(() => Boolean(initialUrlRoom));
 
   const [room, setRoom] = useState<RoomState | null>(null);
   const position = usePositionStore();
@@ -119,14 +136,28 @@ export function App() {
   const [searchSource, setSearchSource] = useState<"all" | "ytmusic" | "soundcloud">("all");
   const [searchResults, setSearchResults] = useState<Track[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [addingId, setAddingId] = useState<string | null>(null);
   const [confirmModal, setConfirmModal] = useState<ResolveResult | null>(null);
   const [fallbackUrlInput, setFallbackUrlInput] = useState("");
   const [settingFallback, setSettingFallback] = useState(false);
   const [showAutoDjInput, setShowAutoDjInput] = useState(false);
   const [skipping, setSkipping] = useState(false);
+  const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
+  const lastVolumeSentAtRef = useRef(0);
   const searchCacheRef = useRef<Map<string, Track[]>>(new Map());
   const searchAbortRef = useRef<AbortController | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoRejoinAbortRef = useRef<AbortController | null>(null);
+  const manualLobbyActionRef = useRef(false);
+
+  const cacheSearch = (key: string, val: Track[]) => {
+    if (searchCacheRef.current.size >= 50) {
+      const oldest = searchCacheRef.current.keys().next().value;
+      if (oldest) searchCacheRef.current.delete(oldest);
+    }
+    searchCacheRef.current.set(key, val);
+  };
 
   // Audio receiver state
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -149,12 +180,26 @@ export function App() {
   const palette = useArtworkTheme(currentTrackArt);
 
   const showToast = (msg: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 3500);
   };
 
   useEffect(() => {
-    if (nickname) localStorage.setItem("dj_nickname_v1", nickname);
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      if (nickname) localStorage.setItem("dj_nickname_v1", nickname);
+    } catch {
+      // ignore storage errors in restricted/private mode
+    }
   }, [nickname]);
 
   // Handle ?spotify_error=... or returning to a room with an existing saved session
@@ -169,28 +214,52 @@ export function App() {
       setJoinCode(code);
       const saved = loadRoomSession(code);
       if (saved) {
+        const ctrl = new AbortController();
+        autoRejoinAbortRef.current = ctrl;
         api
           .getRoom(code)
           .then((r) => {
+            if (ctrl.signal.aborted || manualLobbyActionRef.current) return;
             setMemberId(saved.memberId);
             setMemberToken(saved.memberToken);
             showRoom(r);
           })
           .catch(() => {
-            clearRoomSession(code);
+            if (!ctrl.signal.aborted && !manualLobbyActionRef.current) clearRoomSession(code);
           });
+        return () => ctrl.abort();
       }
     }
   }, []);
 
-  // WebSocket sync with exponential backoff and automatic exit if room no longer exists (404)
+  // Disconnect phone audio cleanly whenever entering TV mode so <audio> unmount never leaves a stale receiver
   useEffect(() => {
-    if (!room?.room_code || !memberToken) return;
+    if (!tvMode) return;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    audioRetryAttemptRef.current = 0;
+    const prev = receiverRef.current;
+    receiverRef.current = null;
+    if (prev) {
+      void prev.disconnect();
+    }
+    clearMediaSession();
+    setListening(false);
+    setActiveTransport("off");
+    setWsConnected(false);
+  }, [tvMode]);
+
+  // WebSocket sync with exponential backoff, pong watchdog, and automatic exit if room no longer exists (404)
+  useEffect(() => {
+    if (!room?.room_code || !memberToken || tvMode) return;
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     let attempt = 0;
+    let lastMsgAt = Date.now();
 
     const connect = () => {
       if (closed) return;
@@ -204,13 +273,19 @@ export function App() {
 
       ws.onopen = () => {
         attempt = 0;
+        lastMsgAt = Date.now();
         setWsConnected(true);
         pingTimer = setInterval(() => {
+          if (Date.now() - lastMsgAt > 45000) {
+            ws?.close();
+            return;
+          }
           if (ws?.readyState === WebSocket.OPEN) ws.send("ping");
         }, 20000);
       };
 
       ws.onmessage = (ev) => {
+        lastMsgAt = Date.now();
         if (ev.data === "pong") return;
         try {
           const msg = JSON.parse(ev.data) as RoomMessage;
@@ -229,6 +304,7 @@ export function App() {
         if (ev.code === 4404 || ev.code === 4401) {
           clearRoomSession(room.room_code);
           await receiverRef.current?.disconnect();
+          clearMediaSession();
           setListening(false);
           setActiveTransport("off");
           setRoom(null);
@@ -239,10 +315,12 @@ export function App() {
         try {
           await api.getRoom(room.room_code);
         } catch (err) {
+          if (closed) return;
           const status = (err as { status?: number })?.status;
           if (status === 404) {
             clearRoomSession(room.room_code);
             await receiverRef.current?.disconnect();
+            clearMediaSession();
             setListening(false);
             setActiveTransport("off");
             setRoom(null);
@@ -250,20 +328,38 @@ export function App() {
             return;
           }
         }
+        if (closed) return;
 
         const delay = Math.min(15000, 1000 * Math.pow(1.8, attempt++)) + Math.random() * 500;
         retryTimer = setTimeout(connect, delay);
       };
     };
 
+    const wakeWs = () => {
+      if (closed || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
+        return;
+      }
+      if (retryTimer) clearTimeout(retryTimer);
+      attempt = 0;
+      connect();
+    };
+    const onOnline = () => wakeWs();
+    const onVis = () => {
+      if (document.visibilityState === "visible") wakeWs();
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVis);
+
     connect();
     return () => {
       closed = true;
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVis);
       if (retryTimer) clearTimeout(retryTimer);
       if (pingTimer) clearInterval(pingTimer);
       ws?.close();
     };
-  }, [room?.room_code, memberToken]);
+  }, [room?.room_code, memberToken, tvMode]);
 
   const isHost = Boolean(room && memberId && room.host_id === memberId);
   const canControl = Boolean(isHost || room?.open_controls);
@@ -281,12 +377,14 @@ export function App() {
       | "transfer_host"
       | "claim_host",
     value?: number | string | boolean
-  ) => {
-    if (!room || !memberToken) return;
+  ): Promise<boolean> => {
+    if (!room || !memberToken) return false;
     try {
       await api.control(room.room_code, memberToken, action, value);
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Action failed");
+      return false;
     }
   };
 
@@ -345,6 +443,7 @@ export function App() {
   useEffect(() => {
     const onOnline = () => {
       if (listeningRef.current) {
+        receiverRef.current?.resetTransportCache();
         audioRetryAttemptRef.current = 0;
         scheduleAudioReconnect("network back online");
       }
@@ -358,19 +457,26 @@ export function App() {
 
   const toggleListen = async (overrideTransport?: AudioTransport) => {
     if (!room || !audioRef.current) return;
-    if (!receiverRef.current) {
+    if (!receiverRef.current || !receiverRef.current.isBoundTo(audioRef.current)) {
+      await receiverRef.current?.disconnect();
       receiverRef.current = new PartyAudioReceiver(audioRef.current, scheduleAudioReconnect);
     }
 
     if (listening && !overrideTransport) {
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      audioRetryAttemptRef.current = 0;
       await receiverRef.current.disconnect();
+      clearMediaSession();
       setListening(false);
       setActiveTransport("off");
       return;
     }
 
     setConnectingAudio(true);
+    audioRetryAttemptRef.current = 0;
     try {
       const mode = await receiverRef.current.connect(
         room.stream_endpoints,
@@ -387,6 +493,7 @@ export function App() {
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Could not connect audio");
+      clearMediaSession();
       setListening(false);
       setActiveTransport("off");
     } finally {
@@ -395,6 +502,8 @@ export function App() {
   };
 
   const handleCreateRoom = async () => {
+    manualLobbyActionRef.current = true;
+    autoRejoinAbortRef.current?.abort();
     setBusyLobby(true);
     setLobbyError(null);
     try {
@@ -418,6 +527,8 @@ export function App() {
     e.preventDefault();
     const code = joinCode.trim().toUpperCase();
     if (!code) return;
+    manualLobbyActionRef.current = true;
+    autoRejoinAbortRef.current?.abort();
     setBusyLobby(true);
     setLobbyError(null);
     try {
@@ -457,7 +568,10 @@ export function App() {
     if (!room || tab !== "search") return;
     const q = searchQuery.trim();
     if (q.length < 2 || q.startsWith("http://") || q.startsWith("https://") || q.startsWith("spotify:")) {
-      if (!q) setSearchResults([]);
+      if (!q) {
+        setSearchResults([]);
+        setSearchError(null);
+      }
       return;
     }
 
@@ -465,6 +579,7 @@ export function App() {
     const cached = searchCacheRef.current.get(cacheKey);
     if (cached) {
       setSearchResults(cached);
+      setSearchError(null);
       setSearching(false);
       return;
     }
@@ -474,18 +589,24 @@ export function App() {
       const ctrl = new AbortController();
       searchAbortRef.current = ctrl;
       setSearching(true);
+      setSearchError(null);
 
       if (searchSource === "all") {
         let ytTracks: Track[] = searchCacheRef.current.get(`ytmusic:${q.toLowerCase()}`) || [];
         let scTracks: Track[] = searchCacheRef.current.get(`soundcloud:${q.toLowerCase()}`) || [];
         let pending = 2;
+        let failed = 0;
 
         const flush = () => {
           if (ctrl.signal.aborted) return;
           const merged = [...ytTracks, ...scTracks];
           setSearchResults(merged);
           if (pending === 0) {
-            searchCacheRef.current.set(cacheKey, merged);
+            if (failed === 2) {
+              setSearchError("Search failed — please try again.");
+            } else if (failed === 0 && merged.length > 0) {
+              cacheSearch(cacheKey, merged);
+            }
             setSearching(false);
           }
         };
@@ -505,11 +626,13 @@ export function App() {
             .then((d) => {
               if (ctrl.signal.aborted) return;
               const list = d.results || [];
-              searchCacheRef.current.set(singleKey, list);
+              if (list.length > 0) cacheSearch(singleKey, list);
               if (src === "ytmusic") ytTracks = list;
               else scTracks = list;
             })
-            .catch(() => {})
+            .catch(() => {
+              if (!ctrl.signal.aborted) failed++;
+            })
             .finally(() => {
               pending--;
               flush();
@@ -524,10 +647,12 @@ export function App() {
           .then((d) => {
             if (ctrl.signal.aborted) return;
             const list = d.results || [];
-            searchCacheRef.current.set(cacheKey, list);
+            if (list.length > 0) cacheSearch(cacheKey, list);
             setSearchResults(list);
           })
-          .catch(() => {})
+          .catch(() => {
+            if (!ctrl.signal.aborted) setSearchError("Search failed — please try again.");
+          })
           .finally(() => {
             if (!ctrl.signal.aborted) setSearching(false);
           });
@@ -558,8 +683,9 @@ export function App() {
         }
       } else {
         const list = data.results || [];
-        searchCacheRef.current.set(`${searchSource}:${q.toLowerCase()}`, list);
+        if (list.length > 0) cacheSearch(`${searchSource}:${q.toLowerCase()}`, list);
         setSearchResults(list);
+        setSearchError(null);
       }
     } catch (err) {
       if ((err as { name?: string })?.name !== "AbortError") {
@@ -584,17 +710,25 @@ export function App() {
   };
 
   // ---- TV STAGE VIEW (/tv?room=CODE) ----
-  const tvRoomCode = room?.room_code || joinCode.trim().toUpperCase();
+  const tvRoomCode = room?.room_code || initialUrlRoom;
   if (tvMode && tvRoomCode) {
     return (
-      <TvView
-        roomCode={tvRoomCode}
-        initialRoom={room}
-        onExit={() => {
-          setTvMode(false);
-          window.history.replaceState({}, "", `/?room=${tvRoomCode}`);
-        }}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-[#060608] flex items-center justify-center gap-3 text-zinc-400">
+            <Loader2 className="h-5 w-5 animate-spin" /> Loading TV Stage...
+          </div>
+        }
+      >
+        <TvView
+          roomCode={tvRoomCode}
+          initialRoom={room}
+          onExit={() => {
+            setTvMode(false);
+            window.history.replaceState({}, "", `/?room=${tvRoomCode}`);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -611,15 +745,19 @@ export function App() {
 
           <div className="rounded-2xl border border-white/10 bg-[#111115] p-5 space-y-4 shadow-2xl">
             <div>
-              <label className="block text-[10px] font-bold uppercase tracking-[0.12em] text-[#92929e] mb-1.5">
+              <label
+                htmlFor="lobby-name"
+                className="block text-[10px] font-bold uppercase tracking-[0.12em] text-[#92929e] mb-1.5"
+              >
                 Your Name
               </label>
               <input
+                id="lobby-name"
                 value={nickname}
                 onChange={(e) => setNickname(e.target.value)}
                 placeholder="Enter name"
                 maxLength={40}
-                className="w-full rounded-lg border border-white/12 bg-[#070709] px-3 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
+                className="w-full rounded-lg border border-white/12 bg-[#070709] px-3 py-2.5 text-base sm:text-sm text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
               />
             </div>
 
@@ -627,10 +765,14 @@ export function App() {
               <>
                 <form onSubmit={handleJoinRoom} className="space-y-3">
                   <div>
-                    <label className="block text-[10px] font-bold uppercase tracking-[0.12em] text-[#92929e] mb-1.5">
+                    <label
+                      htmlFor="lobby-room-code"
+                      className="block text-[10px] font-bold uppercase tracking-[0.12em] text-[#92929e] mb-1.5"
+                    >
                       Room Code
                     </label>
                     <input
+                      id="lobby-room-code"
                       value={joinCode}
                       onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                       placeholder="CODE"
@@ -677,11 +819,12 @@ export function App() {
 
                 <form onSubmit={handleJoinRoom} className="flex gap-2">
                   <input
+                    aria-label="Room code"
                     value={joinCode}
                     onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                     placeholder="CODE"
                     maxLength={6}
-                    className="flex-1 rounded-lg border border-white/12 bg-[#070709] px-3 py-2 text-center font-mono text-sm font-bold uppercase tracking-[0.2em] focus:border-white/40 focus:outline-none"
+                    className="flex-1 rounded-lg border border-white/12 bg-[#070709] px-3 py-2 text-center font-mono text-base sm:text-sm font-bold uppercase tracking-[0.2em] focus:border-white/40 focus:outline-none"
                   />
                   <button
                     type="submit"
@@ -717,12 +860,12 @@ export function App() {
         ...paletteToStyle(palette),
         background: "radial-gradient(circle at 50% 0%, var(--glow-2) 0%, transparent 42%), var(--bg)",
       }}
-      className="min-h-screen pb-20 text-[#f5f5f7] theme-transition"
+      className="min-h-screen pb-[calc(5rem+env(safe-area-inset-bottom))] text-[#f5f5f7] theme-transition"
     >
       <audio ref={audioRef} playsInline className="hidden" />
 
       {/* Compact Sticky Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-white/8 bg-[#070709]/85 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-white/8 bg-[#070709]/85 backdrop-blur-md pt-[env(safe-area-inset-top)]">
         <div className="mx-auto flex max-w-xl items-center justify-between gap-2 px-3.5 py-2.5">
           <div className="flex items-center gap-2 min-w-0">
             <span
@@ -834,7 +977,7 @@ export function App() {
                 void toggleListen(next);
               }}
               aria-label="Audio stream transport"
-              className="rounded-md border border-white/15 bg-[#070709] px-2 py-1 text-[11px] text-zinc-200 focus:outline-none"
+              className="rounded-md border border-white/15 bg-[#070709] px-2 py-1 text-base sm:text-[11px] text-zinc-200 focus:outline-none"
             >
               <option value="auto">Auto</option>
               {room.stream_endpoints.whep && <option value="webrtc">WebRTC</option>}
@@ -907,10 +1050,13 @@ export function App() {
           {/* Seek Bar (controllers only) or Sleek Progress Bar (guests) */}
           {current && (
             <PlaybackProgress
+              trackKey={current.queue_item_id}
               position={position}
               durationSec={room.playback.duration_sec}
               canControl={canControl}
-              onSeek={(sec) => safeControl("seek", sec)}
+              onSeek={async (sec) => {
+                await safeControl("seek", sec);
+              }}
               status={
                 room.playback.is_crossfading
                   ? "Crossfading..."
@@ -980,18 +1126,19 @@ export function App() {
                 </button>
               </div>
 
-              {/* Compact Volume Bar */}
-              <div className="flex items-center gap-2.5 pt-0.5 text-[11px] text-[#92929e]">
+              {/* Compact Volume Bar (local draft prevents thumb jitter during drag) */}
+              <div className="flex items-center gap-2 pt-0.5 text-[11px] text-[#92929e]">
                 <button
                   type="button"
+                  aria-label={room.playback.volume === 0 ? "Unmute" : "Mute"}
                   onClick={() => safeControl("volume", room.playback.volume > 0 ? 0 : 1)}
-                  className="text-[#92929e] hover:text-white"
+                  className="p-2 -ml-1.5 rounded-md text-[#92929e] hover:text-white"
                   title="Toggle Mute"
                 >
                   {room.playback.volume === 0 ? (
-                    <VolumeX className="h-3.5 w-3.5" />
+                    <VolumeX className="h-4 w-4" />
                   ) : (
-                    <Volume2 className="h-3.5 w-3.5" />
+                    <Volume2 className="h-4 w-4" />
                   )}
                 </button>
                 <input
@@ -999,13 +1146,41 @@ export function App() {
                   min={0}
                   max={1}
                   step={0.05}
-                  value={room.playback.volume}
-                  onChange={(e) => safeControl("volume", Number(e.target.value))}
+                  value={volumeDraft !== null ? volumeDraft : room.playback.volume}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setVolumeDraft(next);
+                    const now = Date.now();
+                    if (now - lastVolumeSentAtRef.current >= 120) {
+                      lastVolumeSentAtRef.current = now;
+                      void safeControl("volume", next);
+                    }
+                  }}
+                  onPointerUp={() => {
+                    if (volumeDraft === null) return;
+                    const v = volumeDraft;
+                    setVolumeDraft(null);
+                    void safeControl("volume", v);
+                  }}
+                  onPointerCancel={() => setVolumeDraft(null)}
+                  onBlur={() => {
+                    if (volumeDraft === null) return;
+                    const v = volumeDraft;
+                    setVolumeDraft(null);
+                    void safeControl("volume", v);
+                  }}
+                  onKeyUp={(e) => {
+                    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                      const v = Number((e.target as HTMLInputElement).value);
+                      setVolumeDraft(null);
+                      void safeControl("volume", v);
+                    }
+                  }}
                   aria-label="Master volume"
-                  className="dj-range flex-1 h-3"
+                  className="dj-range flex-1 h-6"
                 />
-                <span className="font-mono tabular-nums w-8 text-right text-[10px]">
-                  {Math.round(room.playback.volume * 100)}%
+                <span className="font-mono tabular-nums w-9 text-right text-[10px]">
+                  {Math.round((volumeDraft !== null ? volumeDraft : room.playback.volume) * 100)}%
                 </span>
               </div>
             </div>
@@ -1151,12 +1326,13 @@ export function App() {
                       <span className="font-mono tabular-nums text-[11px] text-[#92929e] shrink-0">
                         {formatTime(item.track.duration_sec)}
                       </span>
-                      <div className="flex items-center gap-0.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         {canControl && idx > 0 && (
                           <button
                             onClick={() => moveQueueItem(idx, -1)}
                             title="Move up"
-                            className="p-1.5 rounded-md text-[#92929e] hover:bg-white/8 hover:text-white"
+                            aria-label={`Move ${item.track.title} up`}
+                            className="p-2 rounded-md text-[#92929e] hover:bg-white/8 hover:text-white"
                           >
                             <ArrowUp className="h-3.5 w-3.5" />
                           </button>
@@ -1171,7 +1347,8 @@ export function App() {
                               }
                             }}
                             title="Remove"
-                            className="p-1.5 rounded-md text-[#92929e] hover:bg-white/8 hover:text-rose-400"
+                            aria-label={`Remove ${item.track.title}`}
+                            className="p-2 rounded-md text-[#92929e] hover:bg-white/8 hover:text-rose-400"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -1227,8 +1404,9 @@ export function App() {
                           showToast(err instanceof Error ? err.message : "Failed to clear Auto-DJ");
                         }
                       }}
-                      className="p-1 text-[#92929e] hover:text-rose-400"
+                      className="p-2 rounded-md text-[#92929e] hover:text-rose-400"
                       title="Clear Auto-DJ"
+                      aria-label="Clear Auto-DJ playlist"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -1277,7 +1455,7 @@ export function App() {
                     value={fallbackUrlInput}
                     onChange={(e) => setFallbackUrlInput(e.target.value)}
                     placeholder="Paste Spotify, YT Music, or SoundCloud playlist URL..."
-                    className="flex-1 rounded-lg border border-white/15 bg-[#070709] px-2.5 py-1.5 text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
+                    className="flex-1 rounded-lg border border-white/15 bg-[#070709] px-2.5 py-1.5 text-base sm:text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
                   />
                   <button
                     type="submit"
@@ -1302,7 +1480,7 @@ export function App() {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search YT Music / SoundCloud or paste Spotify link..."
-                  className="flex-1 rounded-lg border border-white/15 bg-[#111115] px-3 py-2 text-xs text-white placeholder:text-[#92929e] focus:outline-none"
+                  className="flex-1 rounded-lg border border-white/15 bg-[#111115] px-3 py-2 text-base sm:text-xs text-white placeholder:text-[#92929e] focus:outline-none"
                   style={{ borderColor: searchQuery ? "var(--acc-border)" : undefined }}
                 />
                 <button
@@ -1359,7 +1537,7 @@ export function App() {
                     type="button"
                     onClick={() => fetchVibeRecs(room.room_code)}
                     disabled={loadingVibe}
-                    className="inline-flex items-center gap-1 text-[11px] text-[#92929e] hover:text-white"
+                    className="inline-flex items-center gap-1 p-1.5 -mr-1.5 rounded-md text-[11px] text-[#92929e] hover:text-white"
                   >
                     <RefreshCw className={`h-3 w-3 ${loadingVibe ? "animate-spin" : ""}`} /> Refresh
                   </button>
@@ -1430,6 +1608,17 @@ export function App() {
               </div>
             )}
 
+            {/* Empty / Searching / Error state for Search */}
+            {searchQuery.trim() && searchResults.length === 0 && (
+              <div className="rounded-xl border border-dashed border-white/12 p-5 text-center text-xs text-[#92929e]">
+                {searching
+                  ? "Searching..."
+                  : searchError
+                  ? searchError
+                  : "No matching tracks found."}
+              </div>
+            )}
+
             {/* Instant Search Results */}
             {searchQuery.trim() && searchResults.length > 0 && (
               <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#111115] overflow-hidden">
@@ -1497,58 +1686,76 @@ export function App() {
 
         {/* PLAYLISTS TAB */}
         {tab === "playlists" && (
-          <PlaylistsPanel
-            roomCode={room.room_code}
-            isHost={isHost}
-            onQueueTrack={handleQueueTrack}
-            onSetFallback={async (source, playlistId) => {
-              const res = await api.setFallbackPlaylist(room.room_code, memberToken, {
-                source,
-                playlist_id: playlistId,
-                shuffle: true,
-              });
-              showToast(`Auto-DJ set to "${res.name}" (${res.track_count})`);
-              setTab("queue");
-            }}
-            onError={(msg) => showToast(msg)}
-          />
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center py-8 text-xs text-[#92929e] gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" /> Loading playlists...
+              </div>
+            }
+          >
+            <PlaylistsPanel
+              roomCode={room.room_code}
+              isHost={isHost}
+              onQueueTrack={handleQueueTrack}
+              onSetFallback={async (source, playlistId) => {
+                const res = await api.setFallbackPlaylist(room.room_code, memberToken, {
+                  source,
+                  playlist_id: playlistId,
+                  shuffle: true,
+                });
+                showToast(`Auto-DJ set to "${res.name}" (${res.track_count})`);
+                setTab("queue");
+              }}
+              onError={(msg) => showToast(msg)}
+            />
+          </Suspense>
         )}
       </main>
 
       {confirmModal && (
-        <ConfirmMatchModal
-          resolve={confirmModal}
-          onConfirm={async (candidate) => {
-            setConfirmModal(null);
-            try {
-              await handleQueueTrack(candidate);
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : "Failed to add confirmed track");
-            }
-          }}
-          onClose={() => setConfirmModal(null)}
-        />
+        <Suspense fallback={null}>
+          <ConfirmMatchModal
+            resolve={confirmModal}
+            onConfirm={async (candidate) => {
+              setConfirmModal(null);
+              try {
+                await handleQueueTrack(candidate);
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : "Failed to add confirmed track");
+              }
+            }}
+            onClose={() => setConfirmModal(null)}
+          />
+        </Suspense>
       )}
 
       {showQr && (
-        <QrModal
-          room={room}
-          memberId={memberId}
-          isHost={isHost}
-          onTransferHost={async (targetId) => {
-            await safeControl("transfer_host", targetId);
-            showToast("Host control handed over");
-          }}
-          onClaimHost={async () => {
-            await safeControl("claim_host");
-            showToast("You are now the host");
-          }}
-          onClose={() => setShowQr(false)}
-        />
+        <Suspense fallback={null}>
+          <QrModal
+            room={room}
+            memberId={memberId}
+            isHost={isHost}
+            onTransferHost={async (targetId) => {
+              if (await safeControl("transfer_host", targetId)) {
+                showToast("Host control handed over");
+              }
+            }}
+            onClaimHost={async () => {
+              if (await safeControl("claim_host")) {
+                showToast("You are now the host");
+              }
+            }}
+            onClose={() => setShowQr(false)}
+          />
+        </Suspense>
       )}
 
       {toast && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 rounded-full border border-white/15 bg-[#19191f] text-white px-4 py-2 text-xs font-semibold shadow-2xl">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-50 rounded-full border border-white/15 bg-[#19191f] text-white px-4 py-2 text-xs font-semibold shadow-2xl"
+        >
           {toast}
         </div>
       )}

@@ -15,12 +15,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+COPY --from=ghcr.io/astral-sh/uv:0.11.15 /uv /usr/local/bin/uv
+COPY --from=denoland/deno:bin-2.9.10 /deno /usr/local/bin/deno
 
 WORKDIR /app/server
-COPY server/pyproject.toml ./
-RUN uv pip install --system --no-cache .
+COPY server/pyproject.toml server/uv.lock ./
+RUN uv export --frozen --no-dev --no-emit-project -o requirements.txt \
+    && uv pip install --system --no-cache -r requirements.txt \
+    && uv pip install --system --no-cache --no-deps . \
+    && rm -f requirements.txt
 
 COPY server/app ./app
 COPY --from=web-builder /app/web/dist /app/web/dist

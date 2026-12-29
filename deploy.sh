@@ -7,6 +7,19 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+FORCE=0
+if [ $# -gt 1 ]; then
+  echo "Usage: ./deploy.sh [--force]"
+  exit 1
+elif [ $# -eq 1 ]; then
+  if [ "$1" = "--force" ]; then
+    FORCE=1
+  else
+    echo "Unknown flag: $1 (usage: ./deploy.sh [--force])"
+    exit 1
+  fi
+fi
+
 # Your own server details live in deploy.env, which git ignores
 [ -f deploy.env ] && . ./deploy.env
 VM="${DEPLOY_HOST:?Set DEPLOY_HOST in deploy.env, e.g. user@server}"
@@ -18,52 +31,86 @@ git fetch -q origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "This is not the same as main on GitHub. Pull or push first."; exit 1; }
 
 check_rooms() {
-  [ "${FORCE:-}" = 1 ] && return
-  local rooms
-  rooms=$(curl -fsS -m 5 "$URL/api/health" 2>/dev/null | grep -oE '"rooms":[0-9]+' | cut -d: -f2 || true)
-  [ "${rooms:-0}" = 0 ] || { echo "$rooms open room(s). Deploying ends them. Wait, or use --force."; exit 1; }
+  [ "$FORCE" = 1 ] && return
+  local resp rooms
+  if ! resp=$(curl -fsS -m 5 "$URL/api/health" 2>/dev/null); then
+    echo "Health check failed ($URL/api/health). Aborting (use --force to override)."
+    exit 1
+  fi
+  rooms=$(printf '%s' "$resp" | grep -oE '"rooms":[0-9]+' | cut -d: -f2 || true)
+  if [ -z "$rooms" ]; then
+    echo "Could not parse room count from health response. Aborting (use --force to override)."
+    exit 1
+  fi
+  [ "$rooms" = 0 ] || { echo "$rooms open room(s). Deploying ends them. Wait, or use --force."; exit 1; }
 }
-[ "${1:-}" = "--force" ] && FORCE=1
 check_rooms
 
+echo "Running backend tests..."
+(cd server && PATH="$PWD/.venv/bin:$PATH" .venv/bin/pytest -q)
+
 VERSION=$(git rev-parse --short HEAD)
+trap 'docker rmi "dj-site-app:$VERSION" >/dev/null 2>&1 || true' EXIT
+
 echo "Building $VERSION..."
 docker compose build -q app
 docker tag dj-site-app:latest "dj-site-app:$VERSION"
 
+check_rooms # a party may have started during tests/build
+
 echo "Sending the image to $VM..."
-docker save "dj-site-app:$VERSION" | ssh "$VM" docker load -q
-scp -q docker-compose.yml mediamtx.yml "$VM:$DIR/"
-check_rooms # a party may have started during the build
+docker save "dj-site-app:$VERSION" | gzip -1 | ssh "$VM" 'gunzip | docker load -q'
+scp -q docker-compose.yml "$VM:$DIR/docker-compose.yml.new"
+scp -q mediamtx.yml "$VM:$DIR/mediamtx.yml.new"
 
 echo "Starting..."
 ssh "$VM" bash -s "$DIR" "$VERSION" <<'REMOTE'
 set -euo pipefail
 cd "$1"
+VERSION="$2"
+
+sidecars_changed=0
+if ! cmp -s docker-compose.yml docker-compose.yml.new 2>/dev/null || ! cmp -s mediamtx.yml mediamtx.yml.new 2>/dev/null; then
+  sidecars_changed=1
+fi
+
+[ -f docker-compose.yml ] && cp docker-compose.yml docker-compose.yml.prev
+[ -f mediamtx.yml ] && cp mediamtx.yml mediamtx.yml.prev
+mv docker-compose.yml.new docker-compose.yml
+mv mediamtx.yml.new mediamtx.yml
+
 start() {
-  docker compose up -d --no-build --force-recreate app mediamtx bgutil-provider 2>&1 | tail -3
+  if [ "$1" = 1 ]; then
+    docker compose up -d --no-build --force-recreate app mediamtx bgutil-provider 2>&1 | tail -3
+  else
+    docker compose up -d --no-build --force-recreate app 2>&1 | tail -3
+  fi
   for _ in $(seq 45); do
     [ "$(docker inspect -f '{{.State.Health.Status}}' dj-site-app 2>/dev/null)" = healthy ] && return 0
     sleep 1
   done
   return 1
 }
+
 docker image inspect dj-site-app:latest >/dev/null 2>&1 && docker tag dj-site-app:latest dj-site-app:previous
-docker tag "dj-site-app:$2" dj-site-app:latest
-if start; then
+docker tag "dj-site-app:$VERSION" dj-site-app:latest
+if start "$sidecars_changed"; then
   # Keep only the running version and the one before it
-  docker rmi "dj-site-app:$2" >/dev/null
+  docker rmi "dj-site-app:$VERSION" >/dev/null 2>&1 || true
+  rm -f docker-compose.yml.prev mediamtx.yml.prev
   docker image prune -f --filter label=app=dj-site >/dev/null
-  echo "Running $2."
+  echo "Running $VERSION."
 else
-  docker logs --tail 20 dj-site-app
-  echo "New version is not healthy."
+  docker logs --tail 20 dj-site-app || true
+  echo "New version is not healthy. Rolling back..."
+  [ -f docker-compose.yml.prev ] && mv docker-compose.yml.prev docker-compose.yml
+  [ -f mediamtx.yml.prev ] && mv mediamtx.yml.prev mediamtx.yml
   if docker image inspect dj-site-app:previous >/dev/null 2>&1; then
     docker tag dj-site-app:previous dj-site-app:latest
-    start && echo "Went back to the previous version."
+    start "$sidecars_changed" && echo "Went back to the previous version."
   fi
+  docker rmi "dj-site-app:$VERSION" >/dev/null 2>&1 || true
   exit 1
 fi
 REMOTE
-docker rmi "dj-site-app:$VERSION" >/dev/null
 curl -fsS -m 10 "$URL/api/health" && echo " <- $URL"

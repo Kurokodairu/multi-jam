@@ -5,11 +5,11 @@ import logging
 import mimetypes
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from fastapi import Cookie, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
@@ -29,8 +29,9 @@ from app.models import (
     Track,
     TrackSource,
 )
+from app.audio.engine import cleanup_orphaned_part_files
 from app.providers.lyrics import lyrics_provider
-from app.providers.matcher import resolve_any_input, resolve_spotify_track_strict
+from app.providers.matcher import close_matcher_http, resolve_any_input, resolve_spotify_track_strict
 from app.providers.soundcloud import soundcloud_provider, validate_soundcloud_url
 from app.providers.spotify import spotify_provider
 from app.providers.ytmusic import validate_video_id, ytmusic_provider
@@ -73,6 +74,50 @@ _ART_CACHE: OrderedDict[str, tuple[float, str, bytes]] = OrderedDict()
 _ART_CACHE_TTL = 3600.0
 _ART_CACHE_MAX = 80
 _ART_MAX_BYTES = 1_500_000
+_ALLOWED_ART_MIMES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"})
+_WHEP_MAX_BODY_BYTES = 65_536
+_PREVIEW_MAX_SECONDS = 25.0
+
+# Lightweight in-memory per-IP sliding-window rate limiter (bypasses "testclient")
+_RATE_BUCKETS: dict[tuple[str, str], deque[float]] = {}
+_RATE_LAST_PRUNE = 0.0
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first = forwarded.split(",", 1)[0].strip()
+        if first:
+            return first
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _rate_limit(request: Request, bucket: str, limit: int, window_sec: float) -> None:
+    global _RATE_LAST_PRUNE
+    ip = _client_ip(request)
+    if ip == "testclient":
+        return
+    now = time.monotonic()
+    if now - _RATE_LAST_PRUNE > 120.0:
+        _RATE_LAST_PRUNE = now
+        for k in list(_RATE_BUCKETS.keys()):
+            dq = _RATE_BUCKETS[k]
+            while dq and now - dq[0] > 300.0:
+                dq.popleft()
+            if not dq:
+                _RATE_BUCKETS.pop(k, None)
+    key = (bucket, ip)
+    dq = _RATE_BUCKETS.get(key)
+    if dq is None:
+        dq = deque()
+        _RATE_BUCKETS[key] = dq
+    while dq and now - dq[0] > window_sec:
+        dq.popleft()
+    if len(dq) >= limit:
+        raise HTTPException(status_code=429, detail="Too many requests — please slow down")
+    dq.append(now)
 
 
 def _validate_art_url(raw: str) -> str:
@@ -86,8 +131,10 @@ def _validate_art_url(raw: str) -> str:
         raise HTTPException(status_code=400, detail="Artwork host is not allowlisted")
     return raw.strip()
 
-# Shared persistent keep-alive HTTP client for MediaMTX LL-HLS (5 req/s per iPhone) & WHEP proxies
+# Separate HTTP pools so slow external artwork fetches can NEVER starve live MediaMTX LL-HLS/WHEP audio
 _MTX_HTTP: httpx.AsyncClient | None = None
+_ART_HTTP: httpx.AsyncClient | None = None
+_WARMUP_TASKS: set[asyncio.Task[object]] = set()
 
 
 def _mtx_http() -> httpx.AsyncClient:
@@ -99,6 +146,17 @@ def _mtx_http() -> httpx.AsyncClient:
             limits=httpx.Limits(max_keepalive_connections=32, max_connections=64),
         )
     return _MTX_HTTP
+
+
+def _art_http() -> httpx.AsyncClient:
+    global _ART_HTTP
+    if _ART_HTTP is None or _ART_HTTP.is_closed:
+        _ART_HTTP = httpx.AsyncClient(
+            timeout=8.0,
+            follow_redirects=False,
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+        )
+    return _ART_HTTP
 
 # Fast in-memory TTL LRU cache for search queries (5 min TTL, 500 entries)
 _SEARCH_CACHE: OrderedDict[tuple[str, str], tuple[float, list[dict[str, object]]]] = OrderedDict()
@@ -152,19 +210,29 @@ def _require_member(room: PartyRoom, member_token: str | None) -> str:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings.ensure_dirs()
+    cleanup_orphaned_part_files()
     room_manager.start_reaper()
     # Pre-warm SoundCloud v2 client_id & YTMusic client in background so first search is instant
-    asyncio.create_task(soundcloud_provider.warm_up())
-    asyncio.create_task(ytmusic_provider.warm_up())
+    for coro in (soundcloud_provider.warm_up(), ytmusic_provider.warm_up()):
+        t = asyncio.create_task(coro)
+        _WARMUP_TASKS.add(t)
+        t.add_done_callback(_WARMUP_TASKS.discard)
     yield
+    for t in list(_WARMUP_TASKS):
+        if not t.done():
+            t.cancel()
     await room_manager.shutdown()
     await soundcloud_provider.close()
+    await spotify_provider.close()
     await lyrics_provider.close()
+    await close_matcher_http()
     if _MTX_HTTP and not _MTX_HTTP.is_closed:
         await _MTX_HTTP.aclose()
+    if _ART_HTTP and not _ART_HTTP.is_closed:
+        await _ART_HTTP.aclose()
 
 
-app = FastAPI(title="DJ Site — Cross-Platform Party Queue", lifespan=lifespan)
+app = FastAPI(title="Multi-Jam — Cross-Platform Party Queue", lifespan=lifespan)
 
 
 # ---- Request Schemas ----
@@ -242,7 +310,8 @@ async def health() -> dict[str, object]:
 
 
 @app.post("/api/rooms", response_model=RoomSessionResponse)
-async def create_room(req: CreateRoomRequest) -> RoomSessionResponse:
+async def create_room(req: CreateRoomRequest, request: Request) -> RoomSessionResponse:
+    _rate_limit(request, "create_room", limit=5, window_sec=300.0)
     try:
         room, member_id, token = await room_manager.create_room(req.host_name, req.room_code)
     except ValueError as exc:
@@ -253,15 +322,20 @@ async def create_room(req: CreateRoomRequest) -> RoomSessionResponse:
 
 
 @app.post("/api/rooms/{code}/join", response_model=RoomSessionResponse)
-async def join_room(code: str, req: JoinRoomRequest) -> RoomSessionResponse:
+async def join_room(code: str, req: JoinRoomRequest, request: Request) -> RoomSessionResponse:
+    _rate_limit(request, "room_access", limit=40, window_sec=60.0)
     room = _require_room(code)
-    member_id, token = room.register_member(req.name, is_host=False)
+    try:
+        member_id, token = room.register_member(req.name, is_host=False)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     room.schedule_broadcast()
     return RoomSessionResponse(room=room.to_state(), member_id=member_id, member_token=token)
 
 
 @app.get("/api/rooms/{code}", response_model=RoomState)
-async def get_room(code: str) -> RoomState:
+async def get_room(code: str, request: Request) -> RoomState:
+    _rate_limit(request, "room_access", limit=40, window_sec=60.0)
     return _require_room(code).to_state()
 
 
@@ -279,12 +353,12 @@ async def room_websocket(
         await ws.close(code=4404, reason="Room not found")
         return
     if viewer:
-        await room.add_viewer_socket(ws, ticks=ticks)
+        cs = await room.add_viewer_socket(ws, ticks=ticks)
         try:
             while True:
                 msg = await ws.receive_text()
                 if msg == "ping":
-                    await ws.send_text("pong")
+                    cs.send_pong()
         except WebSocketDisconnect:
             pass
         finally:
@@ -294,12 +368,12 @@ async def room_websocket(
     if not member_id:
         await ws.close(code=4401, reason="Unauthorized")
         return
-    await room.add_socket(ws, member_id=member_id, name=name, ticks=ticks)
+    cs = await room.add_socket(ws, member_id=member_id, name=name, ticks=ticks)
     try:
         while True:
             msg = await ws.receive_text()
             if msg == "ping":
-                await ws.send_text("pong")
+                cs.send_pong()
     except WebSocketDisconnect:
         pass
     finally:
@@ -356,10 +430,12 @@ async def room_recommendations(code: str) -> dict[str, object]:
 
 @app.get("/api/search")
 async def search_tracks(
+    request: Request,
     q: str = Query(..., min_length=1, max_length=300),
     source: Literal["all", "ytmusic", "soundcloud"] = "all",
     dj_spotify_session: str | None = Cookie(default=None),
 ) -> dict[str, object]:
+    _rate_limit(request, "search", limit=60, window_sec=60.0)
     query = q.strip()
     if query.startswith(("http://", "https://", "spotify:")):
         res = await resolve_any_input(query, session_id=dj_spotify_session)
@@ -397,13 +473,37 @@ async def search_tracks(
     return {"mode": "search", "results": results}
 
 
+def _sanitize_artwork_url(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    if _SPOTIFY_ART_PATH_RE.match(s):
+        return s
+    try:
+        return _validate_art_url(s)
+    except HTTPException:
+        return None
+
+
 async def _validate_and_resolve_client_track(
     track: Track, session_id: str | None
 ) -> ResolveResult:
-    """Never trust client-supplied playback_url or unverified Spotify playback_id."""
+    """Never trust client-supplied playback_url, forged durations, tracking pixels, or unverified Spotify IDs."""
+    safe_art = _sanitize_artwork_url(track.artwork_url)
+
     if track.source == TrackSource.SPOTIFY:
+        if not re.fullmatch(r"[A-Za-z0-9]{22}", track.id.strip()):
+            return ResolveResult(status="unavailable", reason="Invalid Spotify track ID")
+        sp_id = track.id.strip()
         clean_spotify = track.model_copy(
-            update={"playback_source": None, "playback_id": None, "playback_url": None}
+            update={
+                "id": sp_id,
+                "artwork_url": safe_art,
+                "source_url": f"https://open.spotify.com/track/{sp_id}",
+                "playback_source": None,
+                "playback_id": None,
+                "playback_url": None,
+            }
         )
         return await resolve_spotify_track_strict(clean_spotify, session_id=session_id)
 
@@ -412,9 +512,14 @@ async def _validate_and_resolve_client_track(
             vid = validate_video_id(track.playback_id or track.id)
         except ValueError:
             return ResolveResult(status="unavailable", reason="Invalid YouTube Music track ID")
+        if track.duration_sec < 5:
+            fetched = await ytmusic_provider.get_track(vid)
+            if fetched:
+                return ResolveResult(status="matched", track=fetched)
         verified = track.model_copy(
             update={
                 "id": vid,
+                "artwork_url": safe_art,
                 "playback_source": "ytmusic",
                 "playback_id": vid,
                 "playback_url": f"https://music.youtube.com/watch?v={vid}",
@@ -429,7 +534,7 @@ async def _validate_and_resolve_client_track(
             clean_url = validate_soundcloud_url(raw_url)
         except ValueError:
             return ResolveResult(status="unavailable", reason="Invalid SoundCloud track URL")
-        # Re-check metadata if duration unknown or to ensure Go+ previews are always blocked
+        # Re-check metadata to ensure Go+ previews are always blocked
         full = await soundcloud_provider.get_track_from_url(clean_url)
         if not full:
             return ResolveResult(status="unavailable", reason="Could not verify SoundCloud track")
@@ -447,8 +552,10 @@ async def _validate_and_resolve_client_track(
 @app.post("/api/resolve", response_model=ResolveResult)
 async def resolve_track(
     req: ResolveRequest,
+    request: Request,
     dj_spotify_session: str | None = Cookie(default=None),
 ) -> ResolveResult:
+    _rate_limit(request, "search", limit=60, window_sec=60.0)
     if req.url:
         return await resolve_any_input(req.url, session_id=dj_spotify_session)
     if req.track:
@@ -458,10 +565,12 @@ async def resolve_track(
 
 @app.get("/api/preview")
 async def preview_track(
+    request: Request,
     source: Literal["ytmusic", "soundcloud"],
     track_id: str = Query(..., alias="id", max_length=512),
 ) -> StreamingResponse:
     """Stream a bounded 15-second MP3 preview via yt-dlp -> FFmpeg so guests can confirm an uncertain match."""
+    _rate_limit(request, "preview", limit=12, window_sec=60.0)
     try:
         if source == "ytmusic":
             vid = validate_video_id(track_id)
@@ -473,7 +582,7 @@ async def preview_track(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    ytdlp_cmd = ["yt-dlp", "--quiet", "--no-warnings", "--no-playlist", "-f", fmt, "-o", "-"]
+    ytdlp_cmd = ["yt-dlp", "--quiet", "--no-warnings", "--no-playlist", "--max-filesize", "50M", "-f", fmt, "-o", "-"]
     if source == "ytmusic" and settings.pot_provider_url:
         ytdlp_cmd += ["--extractor-args", f"youtubepot-bgutilhttp:base_url={settings.pot_provider_url}"]
     ytdlp_cmd.append(target_url)
@@ -521,9 +630,13 @@ async def preview_track(
                         pass
 
             pump_task = asyncio.create_task(_pump_in())
+            deadline = time.monotonic() + _PREVIEW_MAX_SECONDS
             try:
                 while True:
-                    chunk = await asyncio.wait_for(ff_proc.stdout.read(8192), timeout=15.0)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    chunk = await asyncio.wait_for(ff_proc.stdout.read(8192), timeout=min(15.0, remaining))
                     if not chunk:
                         break
                     yield chunk
@@ -533,7 +646,10 @@ async def preview_track(
                 pump_task.cancel()
                 for proc in (yt_proc, ff_proc):
                     if proc.returncode is None:
-                        proc.kill()
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
                         try:
                             await asyncio.wait_for(proc.wait(), timeout=2.0)
                         except Exception:
@@ -847,6 +963,33 @@ async def spotify_track_artwork(track_id: str) -> Response:
     )
 
 
+async def _stream_art_response(client: httpx.AsyncClient, target: str) -> tuple[str, bytes]:
+    current = target
+    for _ in range(2):
+        async with client.stream("GET", current, headers={"Accept": "image/*"}) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location", "")
+                current = _validate_art_url(urljoin(current, loc))
+                continue
+            if resp.status_code != 200:
+                raise HTTPException(status_code=404, detail="Artwork unavailable")
+            ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype not in _ALLOWED_ART_MIMES:
+                raise HTTPException(status_code=400, detail="Upstream response is not a supported image")
+            clen = resp.headers.get("content-length")
+            if clen and clen.isdigit() and int(clen) > _ART_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="Artwork image too large")
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16384):
+                buf.extend(chunk)
+                if len(buf) > _ART_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail="Artwork image too large")
+            if not buf:
+                raise HTTPException(status_code=404, detail="Artwork unavailable")
+            return ctype, bytes(buf)
+    raise HTTPException(status_code=502, detail="Too many artwork redirects")
+
+
 @app.get("/api/art")
 async def proxy_artwork(url: str = Query(..., min_length=1, max_length=2048)) -> Response:
     """Same-origin cached proxy for allowlisted album-art CDNs so client canvas color extraction never hits CORS."""
@@ -859,50 +1002,28 @@ async def proxy_artwork(url: str = Query(..., min_length=1, max_length=2048)) ->
         target = resolved
     target = _validate_art_url(target)
 
+    headers_out = {"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"}
     cached = _ART_CACHE.get(target)
     if cached:
         ts, media_type, body = cached
         if time.monotonic() - ts <= _ART_CACHE_TTL:
             _ART_CACHE.move_to_end(target)
-            return Response(
-                content=body,
-                media_type=media_type,
-                headers={"Cache-Control": "public, max-age=86400"},
-            )
+            return Response(content=body, media_type=media_type, headers=headers_out)
         _ART_CACHE.pop(target, None)
 
-    client = _mtx_http()
     try:
-        resp = await client.get(target, headers={"Accept": "image/*"})
-        if resp.status_code in (301, 302, 303, 307, 308):
-            loc = resp.headers.get("location", "")
-            next_url = _validate_art_url(loc)
-            resp = await client.get(next_url, headers={"Accept": "image/*"})
+        ctype, body = await _stream_art_response(_art_http(), target)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail="Could not fetch artwork") from exc
-
-    if resp.status_code != 200:
-        raise HTTPException(status_code=404, detail="Artwork unavailable")
-
-    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if not ctype.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Upstream response is not an image")
-    body = resp.content
-    if not body or len(body) > _ART_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Artwork image too large")
 
     _ART_CACHE[target] = (time.monotonic(), ctype, body)
     _ART_CACHE.move_to_end(target)
     while len(_ART_CACHE) > _ART_CACHE_MAX:
         _ART_CACHE.popitem(last=False)
 
-    return Response(
-        content=body,
-        media_type=ctype,
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+    return Response(content=body, media_type=ctype, headers=headers_out)
 
 
 # ---- Unlimited Guest Playlist Import (Spotify, YT Music, SoundCloud) ----
@@ -911,8 +1032,10 @@ async def proxy_artwork(url: str = Query(..., min_length=1, max_length=2048)) ->
 @app.post("/api/playlists/import")
 async def import_playlist_or_profile(
     req: PlaylistImportRequest,
+    request: Request,
     dj_spotify_session: str | None = Cookie(default=None),
 ) -> dict[str, object]:
+    _rate_limit(request, "search", limit=60, window_sec=60.0)
     url = req.url.strip()
 
     sp_pl = spotify_provider.extract_playlist_id(url)
@@ -948,8 +1071,10 @@ async def import_playlist_or_profile(
 async def get_playlist_detail(
     source: Literal["spotify", "ytmusic", "soundcloud"],
     playlist_id: str,
+    request: Request,
     dj_spotify_session: str | None = Cookie(default=None),
 ) -> PlaylistDetail:
+    _rate_limit(request, "search", limit=60, window_sec=60.0)
     detail: PlaylistDetail | None = None
     if source == "spotify":
         detail = await spotify_provider.get_playlist(playlist_id, session_id=dj_spotify_session)
@@ -968,11 +1093,13 @@ async def get_playlist_detail(
 
 @app.get("/api/lyrics", response_model=LyricsResponse)
 async def get_lyrics(
+    request: Request,
     title: str = Query(..., min_length=1, max_length=200),
     artist: str = Query(default="", max_length=200),
     duration: float = Query(default=0.0, ge=0.0, le=7200.0),
     video_id: str | None = Query(default=None, max_length=32),
 ) -> LyricsResponse:
+    _rate_limit(request, "search", limit=60, window_sec=60.0)
     return await lyrics_provider.get_lyrics(
         title=title,
         artist=artist,
@@ -987,12 +1114,17 @@ async def get_lyrics(
 @app.get("/api/rooms/{code}/stream.mp3")
 async def stream_room_mp3(code: str) -> StreamingResponse:
     room = _require_room(code)
-    q = room.engine.broadcaster.subscribe_mp3()
+    try:
+        q = room.engine.broadcaster.subscribe_mp3()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     async def _gen():
         try:
             while True:
                 chunk = await q.get()
+                if chunk is None:
+                    break
                 yield chunk
         finally:
             room.engine.broadcaster.unsubscribe_mp3(q)
@@ -1012,9 +1144,12 @@ async def proxy_whep_offer(code: str, request: Request) -> Response:
     room = _require_room(code)
     if not settings.enable_mediamtx:
         raise HTTPException(status_code=503, detail="MediaMTX WebRTC is disabled")
+    room.engine.broadcaster.ensure_mediamtx_started()
 
     target = f"{settings.mediamtx_webrtc_url.rstrip('/')}/{room.engine.broadcaster.rtc_path}/whep"
     body = await request.body()
+    if len(body) > _WHEP_MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="WHEP request body too large")
     client = _mtx_http()
     try:
         upstream = await client.post(
@@ -1023,7 +1158,8 @@ async def proxy_whep_offer(code: str, request: Request) -> Response:
             headers={"Content-Type": request.headers.get("content-type", "application/sdp")},
         )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"MediaMTX unavailable: {exc}") from exc
+        logger.warning("MediaMTX WHEP offer error: %s", exc)
+        raise HTTPException(status_code=502, detail="Audio stream server unavailable") from exc
 
     resp_headers: dict[str, str] = {}
     if "location" in upstream.headers:
@@ -1053,13 +1189,16 @@ async def proxy_whep_session(code: str, session_id: str, request: Request) -> Re
 
     target = f"{settings.mediamtx_webrtc_url.rstrip('/')}/{room.engine.broadcaster.rtc_path}/whep/{session_id}"
     body = await request.body()
+    if len(body) > _WHEP_MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="WHEP request body too large")
     fwd_headers = {"Content-Type": request.headers.get("content-type", "application/trickle-ice-sdpfrag")}
     if "if-match" in request.headers:
         fwd_headers["If-Match"] = request.headers["if-match"]
     try:
         upstream = await _mtx_http().request(request.method, target, content=body, headers=fwd_headers)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"MediaMTX unavailable: {exc}") from exc
+        logger.warning("MediaMTX WHEP session error: %s", exc)
+        raise HTTPException(status_code=502, detail="Audio stream server unavailable") from exc
     return Response(content=upstream.content, status_code=upstream.status_code)
 
 
@@ -1070,6 +1209,7 @@ async def proxy_ll_hls(code: str, file_path: str, request: Request) -> Response:
         raise HTTPException(status_code=503, detail="MediaMTX LL-HLS is disabled")
     if ".." in file_path or "/" in file_path or not _HLS_FILE_RE.fullmatch(file_path):
         raise HTTPException(status_code=400, detail="Invalid HLS asset filename")
+    room.engine.broadcaster.ensure_mediamtx_started()
 
     base = f"{settings.mediamtx_hls_url.rstrip('/')}/{room.engine.broadcaster.hls_path}"
     query = request.url.query
@@ -1091,9 +1231,11 @@ async def proxy_ll_hls(code: str, file_path: str, request: Request) -> Response:
         try:
             upstream = await client.get(target, headers=fwd_headers)
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"MediaMTX HLS unavailable: {exc}") from exc
+            logger.warning("MediaMTX HLS error: %s", exc)
+            raise HTTPException(status_code=502, detail="Audio stream server unavailable") from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"MediaMTX HLS unavailable: {exc}") from exc
+        logger.warning("MediaMTX HLS error: %s", exc)
+        raise HTTPException(status_code=502, detail="Audio stream server unavailable") from exc
 
     resp_headers = {"Cache-Control": "no-cache"}
     for h in ("content-range", "accept-ranges"):

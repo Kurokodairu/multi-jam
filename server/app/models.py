@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class TrackSource(str, Enum):
@@ -28,6 +28,18 @@ class Track(BaseModel):
     match_note: str | None = Field(default=None, max_length=200)
     is_preview_only: bool = False
     is_official_audio: bool = False
+
+    @field_validator("source_url", "artwork_url")
+    @classmethod
+    def _validate_safe_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not s:
+            return None
+        if s.startswith(("https://", "http://", "/api/spotify/art/")):
+            return s
+        raise ValueError("URL must use http://, https://, or /api/spotify/art/")
 
 
 class QueueItem(BaseModel):
