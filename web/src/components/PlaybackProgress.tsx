@@ -31,12 +31,12 @@ export function PlaybackProgress({
   }, [trackKey]);
 
   const commitSeek = async (target: number) => {
-    setScrubSec(null);
     setSeeking(true);
     try {
       await onSeek(target);
     } finally {
       setSeeking(false);
+      setScrubSec(null);
     }
   };
 
@@ -60,9 +60,21 @@ export function PlaybackProgress({
             void commitSeek(scrubSec);
           }}
           onPointerCancel={() => setScrubSec(null)}
-          onBlur={() => setScrubSec(null)}
+          onBlur={() => {
+            if (scrubSec === null || seeking) return;
+            void commitSeek(scrubSec);
+          }}
           onKeyUp={(e) => {
-            if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            if (
+              e.key === "ArrowLeft" ||
+              e.key === "ArrowRight" ||
+              e.key === "ArrowUp" ||
+              e.key === "ArrowDown" ||
+              e.key === "Home" ||
+              e.key === "End" ||
+              e.key === "PageUp" ||
+              e.key === "PageDown"
+            ) {
               const target = Number((e.target as HTMLInputElement).value);
               void commitSeek(target);
             }

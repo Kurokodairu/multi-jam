@@ -9,6 +9,7 @@ import secrets
 import time
 import uuid
 from collections import deque
+from typing import Literal
 
 from fastapi import WebSocket
 
@@ -17,15 +18,18 @@ from app.config import settings
 from app.models import FallbackPlaylistState, QueueItem, RoomMember, RoomState, Track, TrackSource
 from app.providers.matcher import resolve_spotify_track_strict
 from app.providers.soundcloud import soundcloud_provider, validate_soundcloud_url
-from app.providers.ytmusic import validate_video_id
+from app.providers.ytmusic import validate_video_id, ytmusic_provider
 
 ROOM_CODE_RE = re.compile(r"^[A-Z0-9]{4,6}$")
 MAX_ROOMS = 20
 MAX_QUEUE_SIZE = 100
 MAX_MEMBERS_PER_ROOM = 80
+MAX_SOCKETS_PER_MEMBER = 4
+MAX_VIEWERS_PER_ROOM = 16
 ROOM_IDLE_TTL_SEC = 45 * 60  # 45 minutes with 0 sockets & 0 audio listeners
 ROOM_NO_MUSIC_TTL_SEC = 60 * 60  # 1 hour with no music playing (even if tabs/TV stay open)
 HOST_OFFLINE_CLAIM_SEC = 60.0
+_CLOSE_TASKS: set[asyncio.Task[None]] = set()
 
 
 def _gen_room_code() -> str:
@@ -47,6 +51,7 @@ class _ClientSocket:
         self._on_dead = on_dead
         self._latest: str | None = None
         self._tick: str | None = None
+        self._visual: str | None = None
         self._pong_pending: bool = False
         self._event = asyncio.Event()
         self._closed = False
@@ -66,6 +71,13 @@ class _ClientSocket:
         self._tick = payload
         self._event.set()
 
+    def send_visual(self, payload: str) -> None:
+        """Coalesced low-priority visual telemetry slot for TV reactive lighting."""
+        if self._closed:
+            return
+        self._visual = payload
+        self._event.set()
+
     def send_pong(self) -> None:
         """Route pong frames through the single sender task so ws.send_text is never concurrent."""
         if self._closed:
@@ -74,18 +86,24 @@ class _ClientSocket:
         self._event.set()
 
     def _take(self) -> str | None:
+        # Full state takes priority over pong so ping spam can never starve room updates
+        if self._latest is not None:
+            msg, self._latest = self._latest, None
+            return msg
         if self._pong_pending:
             self._pong_pending = False
             return "pong"
-        if self._latest is not None:
-            msg, self._latest = self._latest, None
-        else:
+        if self._tick is not None:
             msg, self._tick = self._tick, None
-        return msg
+            return msg
+        if self._visual is not None:
+            msg, self._visual = self._visual, None
+            return msg
+        return None
 
-    async def _close_ws_safely(self) -> None:
+    async def _close_ws_safely(self, code: int = 1011, reason: str = "Send timeout") -> None:
         try:
-            await asyncio.wait_for(self.ws.close(code=1011, reason="Send timeout"), timeout=1.0)
+            await asyncio.wait_for(self.ws.close(code=code, reason=reason), timeout=1.0)
         except Exception:
             pass
 
@@ -100,7 +118,9 @@ class _ClientSocket:
                     except Exception:
                         self._closed = True
                         self._on_dead(self)
-                        asyncio.create_task(self._close_ws_safely())
+                        t = asyncio.create_task(self._close_ws_safely())
+                        _CLOSE_TASKS.add(t)
+                        t.add_done_callback(_CLOSE_TASKS.discard)
                         return
         except asyncio.CancelledError:
             pass
@@ -128,10 +148,13 @@ class PartyRoom:
         self._viewer_sockets: dict[WebSocket, _ClientSocket] = {}
         self._last_sent_key: str | None = None
         self._host_disconnected_at: float | None = None
+        self._disconnected_at: dict[str, float] = {}
+        self._registered_at: dict[str, float] = {}
         self.fair_queue: bool = True
         self.open_controls: bool = False
 
-        # Fallback (Auto-DJ) playlist state — plays automatically whenever main queue is empty
+        # Fallback (Auto-DJ) state — plays automatically whenever main queue is empty
+        self._fallback_mode: Literal["playlist", "vibe"] | None = None
         self._fallback_name: str | None = None
         self._fallback_source: TrackSource | None = None
         self._fallback_tracks: list[Track] = []
@@ -141,6 +164,8 @@ class PartyRoom:
         self._fallback_next_item: QueueItem | None = None
         self._fallback_prep_task: asyncio.Task[None] | None = None
         self._fallback_session_id: str | None = None
+        self._vibe_seed_vid: str | None = None
+        self._fallback_exhausted_until: float = 0.0
 
         self.host_id, self.initial_host_token = self.register_member(host_name or "Host", is_host=True)
         self.host_name = self.members[self.host_id].name
@@ -153,18 +178,28 @@ class PartyRoom:
             notify_state_change=self.schedule_broadcast,
             notify_tick=self.broadcast_tick,
             notify_idle_check=self.broadcast_if_changed,
+            notify_bass=self.broadcast_bass,
+            has_visual_viewers=lambda: bool(self._viewer_sockets),
         )
 
     def register_member(self, name: str, is_host: bool = False) -> tuple[str, str]:
+        now = time.time()
         if len(self.members) >= MAX_MEMBERS_PER_ROOM:
-            # Prune the oldest offline non-host member before rejecting joins
-            evict_id = next(
-                (mid for mid, m in self.members.items() if not m.online and mid != self.host_id),
-                None,
-            )
-            if evict_id is None:
+            # Prune the offline non-host member who disconnected longest ago (skip fresh pending joins)
+            candidates = [
+                (self._disconnected_at.get(mid, self._registered_at.get(mid, 0.0)), mid)
+                for mid, m in self.members.items()
+                if not m.online
+                and mid != self.host_id
+                and (now - self._registered_at.get(mid, 0.0)) > 15.0
+            ]
+            if not candidates:
                 raise RuntimeError(f"Room member limit ({MAX_MEMBERS_PER_ROOM}) reached")
+            candidates.sort()
+            evict_id = candidates[0][1]
             self.members.pop(evict_id, None)
+            self._disconnected_at.pop(evict_id, None)
+            self._registered_at.pop(evict_id, None)
             self._token_hashes = {h: mid for h, mid in self._token_hashes.items() if mid != evict_id}
         member_id = "m_" + uuid.uuid4().hex[:10]
         token = secrets.token_urlsafe(32)
@@ -175,6 +210,7 @@ class PartyRoom:
             is_host=is_host,
             online=False,  # marked online once the WebSocket actually connects
         )
+        self._registered_at[member_id] = now
         self._token_hashes[_hash_token(token)] = member_id
         self.touch()
         return member_id, token
@@ -239,10 +275,10 @@ class PartyRoom:
         # Main party queue ALWAYS goes first!
         if self.queue:
             return self.queue[0]
-        # Otherwise play from Host's Fallback Playlist (Auto-DJ)
+        # Otherwise play from Host's Fallback Playlist or Endless Vibe Auto-DJ
         if self._fallback_next_item is not None:
             return self._fallback_next_item
-        if self._fallback_tracks:
+        if self._fallback_tracks or self._fallback_mode == "vibe":
             self._schedule_fallback_prep()
         return None
 
@@ -253,7 +289,7 @@ class PartyRoom:
         if self._fallback_next_item and self._fallback_next_item.queue_item_id == queue_item_id:
             item = self._fallback_next_item
             self._fallback_next_item = None
-            if self._fallback_tracks:
+            if self._fallback_tracks or self._fallback_mode == "vibe":
                 self._schedule_fallback_prep()
             return item
         return None
@@ -266,15 +302,87 @@ class PartyRoom:
         self._fallback_pos = 0
 
     def _schedule_fallback_prep(self) -> None:
-        if not self._fallback_tracks or self._fallback_next_item is not None:
+        if (not self._fallback_tracks and self._fallback_mode != "vibe") or self._fallback_next_item is not None:
+            return
+        if time.monotonic() < self._fallback_exhausted_until:
             return
         if self._fallback_prep_task and not self._fallback_prep_task.done():
             return
         self._fallback_prep_task = asyncio.create_task(self._prepare_next_fallback_item())
 
+    def _pick_vibe_seed_vid(self) -> str | None:
+        candidates: list[Track] = []
+        cur = self.engine.status().current_item
+        if cur:
+            candidates.append(cur.track)
+        candidates.extend(item.track for item in self.queue[:3])
+        candidates.extend(item.track for item in list(self.history)[:5])
+        for t in candidates:
+            if t.playback_source == "ytmusic" and t.playback_id:
+                try:
+                    return validate_video_id(t.playback_id)
+                except ValueError:
+                    continue
+        if self._vibe_seed_vid:
+            return self._vibe_seed_vid
+        return None
+
+    async def _prepare_vibe_next_item(self) -> None:
+        backoff = 3.0
+        empty_passes = 0
+        while self._fallback_mode == "vibe" and self._fallback_next_item is None:
+            seed_vid = self._pick_vibe_seed_vid()
+            if not seed_vid:
+                return
+            recs = await ytmusic_provider.get_recommendations(seed_vid, limit=18)
+            excluded: set[str] = set()
+            for item in self.engine.active_or_fading_items():
+                excluded |= self._track_identity(item.track)
+            for item in self.queue:
+                excluded |= self._track_identity(item.track)
+            for item in list(self.history)[:25]:
+                excluded |= self._track_identity(item.track)
+            fresh = [
+                t for t in recs
+                if not (self._track_identity(t) & excluded) and t.playback_source == "ytmusic" and t.playback_id
+            ]
+            if fresh:
+                chosen = random.choice(fresh[: min(5, len(fresh))])
+                vid = validate_video_id(chosen.playback_id or chosen.id)
+                playable = chosen.model_copy(
+                    update={
+                        "id": vid,
+                        "playback_source": "ytmusic",
+                        "playback_id": vid,
+                        "playback_url": f"https://music.youtube.com/watch?v={vid}",
+                    }
+                )
+                self._vibe_seed_vid = vid
+                self._fallback_next_item = QueueItem(
+                    queue_item_id="fb_" + uuid.uuid4().hex[:8],
+                    track=playable,
+                    added_by="Endless Vibe",
+                    added_by_id="__fallback__",
+                    added_at=time.time(),
+                    is_fallback=True,
+                )
+                self.engine.notify_queue_updated()
+                self.schedule_broadcast()
+                return
+            empty_passes += 1
+            if empty_passes >= 3:
+                self._fallback_exhausted_until = time.monotonic() + 60.0
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(30.0, backoff * 1.5)
+
     async def _prepare_next_fallback_item(self) -> None:
-        """Pick & verify the next playable track from the fallback playlist; stops after repeated empty passes."""
+        """Pick & verify the next playable track from the fallback playlist or Endless Vibe."""
+        my_task = asyncio.current_task()
         try:
+            if self._fallback_mode == "vibe":
+                await self._prepare_vibe_next_item()
+                return
             backoff = 3.0
             empty_passes = 0
             while self._fallback_tracks and self._fallback_next_item is None:
@@ -282,7 +390,7 @@ class PartyRoom:
                 attempts = min(total, 15)
                 found = False
                 for _ in range(attempts):
-                    if not self._fallback_tracks:
+                    if not self._fallback_tracks or self._fallback_mode != "playlist":
                         return
                     if self._fallback_pos >= len(self._fallback_order):
                         self._rebuild_fallback_order()
@@ -332,11 +440,15 @@ class PartyRoom:
                 if not found:
                     empty_passes += 1
                     if empty_passes >= 3:
+                        self._fallback_exhausted_until = time.monotonic() + 60.0
                         return
                     await asyncio.sleep(backoff)
                     backoff = min(30.0, backoff * 1.5)
         except asyncio.CancelledError:
             pass
+        finally:
+            if self._fallback_prep_task is my_task:
+                self._fallback_prep_task = None
 
     async def set_fallback_playlist(
         self,
@@ -347,18 +459,40 @@ class PartyRoom:
         session_id: str | None = None,
     ) -> None:
         self.touch()
-        if self._fallback_prep_task and not self._fallback_prep_task.done():
-            self._fallback_prep_task.cancel()
         playable_tracks = [t for t in tracks if not t.is_preview_only]
         if not playable_tracks:
             raise ValueError("Playlist has no playable tracks")
+        if self._fallback_prep_task and not self._fallback_prep_task.done():
+            self._fallback_prep_task.cancel()
+        self._fallback_prep_task = None
+        self._fallback_mode = "playlist"
         self._fallback_name = name[:120]
         self._fallback_source = source
         self._fallback_tracks = playable_tracks
         self._fallback_shuffle = shuffle
         self._fallback_session_id = session_id
         self._fallback_next_item = None
+        self._fallback_exhausted_until = 0.0
         self._rebuild_fallback_order()
+        self._schedule_fallback_prep()
+        self.engine.notify_queue_updated()
+        self.schedule_broadcast()
+
+    async def set_fallback_vibe(self) -> None:
+        """Enable zero-config Endless Vibe Auto-DJ seeded from whatever played in the room."""
+        self.touch()
+        if self._fallback_prep_task and not self._fallback_prep_task.done():
+            self._fallback_prep_task.cancel()
+        self._fallback_prep_task = None
+        self._fallback_mode = "vibe"
+        self._fallback_name = "Endless Vibe"
+        self._fallback_source = TrackSource.YTMUSIC
+        self._fallback_tracks = []
+        self._fallback_order = []
+        self._fallback_pos = 0
+        self._fallback_session_id = None
+        self._fallback_next_item = None
+        self._fallback_exhausted_until = 0.0
         self._schedule_fallback_prep()
         self.engine.notify_queue_updated()
         self.schedule_broadcast()
@@ -367,8 +501,10 @@ class PartyRoom:
         self.touch()
         if self._fallback_prep_task and not self._fallback_prep_task.done():
             self._fallback_prep_task.cancel()
+        self._fallback_prep_task = None
         self._fallback_shuffle = shuffle
-        if self._fallback_tracks:
+        self._fallback_exhausted_until = 0.0
+        if self._fallback_tracks and self._fallback_mode == "playlist":
             self._rebuild_fallback_order()
             self._fallback_next_item = None
             self._schedule_fallback_prep()
@@ -379,18 +515,27 @@ class PartyRoom:
         self.touch()
         if self._fallback_prep_task and not self._fallback_prep_task.done():
             self._fallback_prep_task.cancel()
+        self._fallback_prep_task = None
+        self._fallback_mode = None
         self._fallback_name = None
         self._fallback_source = None
         self._fallback_tracks = []
         self._fallback_order = []
         self._fallback_pos = 0
         self._fallback_next_item = None
+        self._vibe_seed_vid = None
+        self._fallback_exhausted_until = 0.0
         self.engine.notify_queue_updated()
         self.schedule_broadcast()
 
     def _on_track_finished(self, item: QueueItem) -> None:
         self.last_playback_at = time.time()
         self.history.appendleft(item)
+        if item.track.playback_source == "ytmusic" and item.track.playback_id:
+            self._vibe_seed_vid = item.track.playback_id
+        if self._fallback_mode == "vibe" and self._fallback_next_item is None:
+            self._fallback_exhausted_until = 0.0
+            self._schedule_fallback_prep()
 
     def stream_endpoints(self) -> dict[str, str]:
         code = self.code
@@ -409,12 +554,22 @@ class PartyRoom:
 
     def to_state(self) -> RoomState:
         fb_state = None
-        if self._fallback_tracks and self._fallback_name and self._fallback_source:
+        if self._fallback_mode == "vibe":
+            fb_state = FallbackPlaylistState(
+                name=self._fallback_name or "Endless Vibe",
+                source=TrackSource.YTMUSIC,
+                total_tracks=0,
+                shuffle=True,
+                mode="vibe",
+                next_track=self._fallback_next_item.track if self._fallback_next_item else None,
+            )
+        elif self._fallback_tracks and self._fallback_name and self._fallback_source:
             fb_state = FallbackPlaylistState(
                 name=self._fallback_name,
                 source=self._fallback_source,
                 total_tracks=len(self._fallback_tracks),
                 shuffle=self._fallback_shuffle,
+                mode="playlist",
                 next_track=self._fallback_next_item.track if self._fallback_next_item else None,
             )
         return RoomState(
@@ -436,17 +591,37 @@ class PartyRoom:
         )
 
     async def add_socket(
-        self, ws: WebSocket, member_id: str, name: str | None = None, ticks: bool = False
-    ) -> _ClientSocket:
-        await ws.accept()
+        self,
+        ws: WebSocket,
+        member_id: str,
+        name: str | None = None,
+        ticks: bool = False,
+        already_accepted: bool = False,
+    ) -> _ClientSocket | None:
+        if not already_accepted:
+            await ws.accept()
+        if member_id not in self.members:
+            try:
+                await asyncio.wait_for(ws.close(code=4401, reason="Unauthorized"), timeout=1.0)
+            except Exception:
+                pass
+            return None
         self.touch()
         self.engine.broadcaster.ensure_mediamtx_started()
-        if member_id in self.members:
-            self.members[member_id].online = True
-            if name and name.strip():
-                self.members[member_id].name = name.strip()[:40]
-                if member_id == self.host_id:
-                    self.host_name = self.members[member_id].name
+        member_sockets = [other for other in self._sockets.values() if other.member_id == member_id]
+        if len(member_sockets) >= MAX_SOCKETS_PER_MEMBER:
+            oldest = member_sockets[0]
+            self._sockets.pop(oldest.ws, None)
+            oldest.close()
+            t = asyncio.create_task(oldest._close_ws_safely(code=1000, reason="Replaced by newer session"))
+            _CLOSE_TASKS.add(t)
+            t.add_done_callback(_CLOSE_TASKS.discard)
+        self.members[member_id].online = True
+        self._disconnected_at.pop(member_id, None)
+        if name and name.strip():
+            self.members[member_id].name = name.strip()[:40]
+            if member_id == self.host_id:
+                self.host_name = self.members[member_id].name
         if member_id == self.host_id:
             self._host_disconnected_at = None
 
@@ -460,9 +635,11 @@ class PartyRoom:
         cs.close()
         still_connected = any(other.member_id == cs.member_id for other in self._sockets.values())
         if not still_connected and cs.member_id in self.members:
+            now = time.time()
             self.members[cs.member_id].online = False
+            self._disconnected_at[cs.member_id] = now
             if cs.member_id == self.host_id:
-                self._host_disconnected_at = time.time()
+                self._host_disconnected_at = now
         self.schedule_broadcast()
 
     def remove_socket(self, ws: WebSocket) -> None:
@@ -470,15 +647,35 @@ class PartyRoom:
         if cs:
             self._drop_client_socket(cs)
 
-    async def add_viewer_socket(self, ws: WebSocket, ticks: bool = False) -> _ClientSocket:
+    async def add_viewer_socket(
+        self,
+        ws: WebSocket,
+        ticks: bool = False,
+        already_accepted: bool = False,
+    ) -> _ClientSocket | None:
         """Read-only viewer WebSocket for TV / Living Room big-screen display."""
-        await ws.accept()
+        if not already_accepted:
+            await ws.accept()
+        if len(self._viewer_sockets) >= MAX_VIEWERS_PER_ROOM:
+            try:
+                await asyncio.wait_for(ws.close(code=4429, reason="Too many TV viewers"), timeout=1.0)
+            except Exception:
+                pass
+            return None
         self.touch()
         self.engine.broadcaster.ensure_mediamtx_started()
         cs = _ClientSocket(ws, "__tv__", self._drop_viewer_socket, ticks=ticks)
         self._viewer_sockets[ws] = cs
         cs.send_latest(self._full_payload(self.to_state(), ticks))
         return cs
+
+    def broadcast_bass(self, level: float) -> None:
+        """Send low-priority sub-bass level ONLY to TV viewer sockets."""
+        if not self._viewer_sockets:
+            return
+        payload = f'{{"type":"v","b":{level:.3f}}}'
+        for cs in self._viewer_sockets.values():
+            cs.send_visual(payload)
 
     def _drop_viewer_socket(self, cs: _ClientSocket) -> None:
         self._viewer_sockets.pop(cs.ws, None)
@@ -559,11 +756,11 @@ class PartyRoom:
         return keys
 
     def find_duplicate(self, track: Track) -> str | None:
-        """Return a human-readable reason if the exact track is already playing or queued."""
+        """Return a human-readable reason if the exact track is playing, fading in, or queued."""
         incoming = self._track_identity(track)
-        cur = self.engine.status().current_item
-        if cur and (self._track_identity(cur.track) & incoming):
-            return f'"{track.title}" is already playing right now'
+        for cur in self.engine.active_or_fading_items():
+            if self._track_identity(cur.track) & incoming:
+                return f'"{track.title}" is already playing right now'
         for item in self.queue:
             if self._track_identity(item.track) & incoming:
                 return f'"{track.title}" is already in the queue (added by {item.added_by})'
@@ -640,6 +837,9 @@ class PartyRoom:
             self._insert_fair(item)
         else:
             self.queue.append(item)
+        if self._fallback_mode == "vibe" and self._fallback_next_item is None:
+            self._fallback_exhausted_until = 0.0
+            self._schedule_fallback_prep()
         self.engine.notify_queue_updated()
         self.schedule_broadcast()
         return item
@@ -681,12 +881,65 @@ class PartyRoom:
             return False
         if member_id == self.host_id:
             return await self.engine.skip()
-        if member_id not in current.skip_votes:
-            current.skip_votes.append(member_id)
+        if member_id in current.skip_votes:
+            current.skip_votes.remove(member_id)
+            self.schedule_broadcast()
+            return False
+        current.skip_votes.append(member_id)
         if len(current.skip_votes) >= self.vote_skip_threshold:
-            return await self.engine.skip()
+            skipped = await self.engine.skip()
+            if not skipped and self.engine._fading:
+                self.engine.request_skip_item(current.queue_item_id)
+                self.schedule_broadcast()
+            return skipped
         self.schedule_broadcast()
         return False
+
+    async def clear_queue(self, requester_id: str) -> int:
+        self.touch()
+        if requester_id != self.host_id:
+            raise PermissionError("Only the host can clear the queue")
+        removed = len(self.queue)
+        self.queue.clear()
+        self.engine.notify_queue_updated()
+        self.schedule_broadcast()
+        return removed
+
+    async def clear_member_tracks(self, target_member_id: str, requester_id: str) -> int:
+        self.touch()
+        if requester_id != self.host_id:
+            raise PermissionError("Only the host can clear a guest's songs")
+        before = len(self.queue)
+        self.queue = [it for it in self.queue if it.added_by_id != target_member_id]
+        removed = before - len(self.queue)
+        if removed:
+            self.engine.notify_queue_updated()
+            self.schedule_broadcast()
+        return removed
+
+    async def kick_member(self, target_member_id: str, requester_id: str, purge_tracks: bool = True) -> None:
+        self.touch()
+        if requester_id != self.host_id:
+            raise PermissionError("Only the host can remove guests")
+        if target_member_id == self.host_id:
+            raise ValueError("Host cannot kick themselves")
+        if target_member_id not in self.members:
+            raise ValueError("Member not found in room")
+        self.members.pop(target_member_id, None)
+        self._disconnected_at.pop(target_member_id, None)
+        self._registered_at.pop(target_member_id, None)
+        self._token_hashes = {h: mid for h, mid in self._token_hashes.items() if mid != target_member_id}
+        if purge_tracks:
+            self.queue = [it for it in self.queue if it.added_by_id != target_member_id]
+        kicked_sockets = [cs for cs in self._sockets.values() if cs.member_id == target_member_id]
+        for cs in kicked_sockets:
+            self._sockets.pop(cs.ws, None)
+            cs.close()
+            t = asyncio.create_task(cs._close_ws_safely(code=4401, reason="Removed by host"))
+            _CLOSE_TASKS.add(t)
+            t.add_done_callback(_CLOSE_TASKS.discard)
+        self.engine.notify_queue_updated()
+        self.schedule_broadcast()
 
     async def transfer_host(self, new_host_id: str, requester_id: str, claim: bool = False) -> None:
         self.touch()

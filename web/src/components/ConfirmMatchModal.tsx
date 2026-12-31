@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { Check, Pause, Play, ShieldAlert, X } from "lucide-react";
 import type { ResolveResult, Track } from "../types";
 import { formatTime } from "../lib/api";
+import { trackPreviewKey, useTrackPreview } from "../lib/useTrackPreview";
 
 interface Props {
   resolve: ResolveResult;
@@ -10,58 +11,17 @@ interface Props {
 }
 
 export function ConfirmMatchModal({ resolve, onConfirm, onClose }: Props) {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const previewSeqRef = useRef(0);
-  const [previewKey, setPreviewKey] = useState<string | null>(null);
-
-  const releasePreview = () => {
-    ++previewSeqRef.current;
-    const el = audioRef.current;
-    if (el) {
-      el.pause();
-      el.removeAttribute("src");
-      el.load();
-    }
-  };
+  const { previewKey, togglePreview, stopPreview } = useTrackPreview();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      releasePreview();
-    };
-  }, [onClose]);
-
-  const togglePreview = (cand: Track) => {
-    const key = `${cand.source}:${cand.id}`;
-    if (previewKey === key) {
-      releasePreview();
-      setPreviewKey(null);
-      return;
-    }
-    const seq = ++previewSeqRef.current;
-    if (!audioRef.current) {
-      audioRef.current = new Audio();
-      audioRef.current.onended = () => {
-        if (previewSeqRef.current === seq) setPreviewKey(null);
-      };
-    } else {
-      audioRef.current.onended = () => {
-        if (previewSeqRef.current === seq) setPreviewKey(null);
-      };
-    }
-    const src = cand.playback_source || (cand.source === "soundcloud" ? "soundcloud" : "ytmusic");
-    const id = cand.playback_id || cand.id;
-    audioRef.current.src = `/api/preview?source=${encodeURIComponent(src)}&id=${encodeURIComponent(id)}`;
-    setPreviewKey(key);
-    audioRef.current.play().catch(() => {
-      // Ignore AbortError from switching previews quickly
-      if (previewSeqRef.current === seq) setPreviewKey(null);
-    });
-  };
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   return (
     <div
@@ -121,7 +81,7 @@ export function ConfirmMatchModal({ resolve, onConfirm, onClose }: Props) {
 
         <div className="max-h-[55vh] overflow-y-auto divide-y divide-white/8">
           {resolve.candidates.map((cand) => {
-            const key = `${cand.source}:${cand.id}`;
+            const key = trackPreviewKey(cand);
             const isPlaying = previewKey === key;
             return (
               <div key={key} className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-white/4">
@@ -162,7 +122,7 @@ export function ConfirmMatchModal({ resolve, onConfirm, onClose }: Props) {
                 </div>
                 <button
                   onClick={() => {
-                    releasePreview();
+                    stopPreview();
                     onConfirm(cand);
                   }}
                   className="shrink-0 inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-bold theme-transition"

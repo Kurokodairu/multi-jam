@@ -14,12 +14,13 @@ jobs:
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - name: Install dependencies and run pytest
         working-directory: server
         run: |
-          uv venv --python 3.12
-          uv pip install --python .venv/bin/python -e ".[dev]"
-          PATH="$PWD/.venv/bin:$PATH" .venv/bin/pytest -q
+          uv sync --frozen --extra dev --python 3.12
+          uv run --no-sync pytest -q
 
   frontend:
     runs-on: ubuntu-latest

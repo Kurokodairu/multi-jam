@@ -8,8 +8,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from pydantic import ValidationError
 
-from app.models import PlaylistDetail, PlaylistSummary, Track, TrackSource
+from app.models import PlaylistDetail, PlaylistSummary, Track, TrackSource, clean_duration, clean_text, clean_url as clean_url_fn
 
 logger = logging.getLogger(__name__)
 
@@ -96,21 +97,24 @@ def _v2_track_to_model(item: dict[str, Any]) -> Track | None:
     if isinstance(artwork, str):
         artwork = artwork.replace("-large.", "-t300x300.")
     dur_ms = item.get("full_duration") or item.get("duration") or 0
-    return Track(
-        id=str(item.get("id") or clean_url),
-        source=TrackSource.SOUNDCLOUD,
-        playback_source="soundcloud",
-        playback_id=clean_url,
-        playback_url=clean_url,
-        title=item.get("title") or "Unknown SoundCloud Track",
-        artist=(item.get("user") or {}).get("username") or "Unknown Artist",
-        duration_sec=int(round(float(dur_ms) / 1000.0)),
-        artwork_url=artwork,
-        source_url=clean_url,
-        exact_match=True,
-        is_preview_only=preview_only,
-        match_note="SoundCloud Go+ 30s preview only" if preview_only else None,
-    )
+    try:
+        return Track(
+            id=clean_text(item.get("id") or clean_url, clean_url, 512),
+            source=TrackSource.SOUNDCLOUD,
+            playback_source="soundcloud",
+            playback_id=clean_url,
+            playback_url=clean_url,
+            title=clean_text(item.get("title"), "Unknown SoundCloud Track"),
+            artist=clean_text((item.get("user") or {}).get("username"), "Unknown Artist"),
+            duration_sec=clean_duration(float(dur_ms or 0) / 1000.0),
+            artwork_url=clean_url_fn(artwork),
+            source_url=clean_url,
+            exact_match=True,
+            is_preview_only=preview_only,
+            match_note="SoundCloud Go+ 30s preview only" if preview_only else None,
+        )
+    except ValidationError:
+        return None
 
 
 def _entry_to_track(info: dict[str, Any]) -> Track | None:
@@ -121,28 +125,31 @@ def _entry_to_track(info: dict[str, Any]) -> Track | None:
         clean_url = validate_soundcloud_url(str(webpage_url))
     except ValueError:
         return None
-    track_id = str(info.get("id") or clean_url)
+    track_id = clean_text(info.get("id") or clean_url, clean_url, 512)
     preview_only = is_soundcloud_preview_only(info)
     thumbs = info.get("thumbnails") or []
     artwork = info.get("thumbnail")
     if not artwork and thumbs:
         best = max(thumbs, key=lambda t: (t.get("width") or 0))
         artwork = best.get("url")
-    return Track(
-        id=track_id,
-        source=TrackSource.SOUNDCLOUD,
-        playback_source="soundcloud",
-        playback_id=clean_url,
-        playback_url=clean_url,
-        title=info.get("title") or "Unknown SoundCloud Track",
-        artist=info.get("uploader") or info.get("artist") or "Unknown Artist",
-        duration_sec=int(info.get("duration") or 0),
-        artwork_url=artwork,
-        source_url=clean_url,
-        exact_match=True,
-        is_preview_only=preview_only,
-        match_note="SoundCloud Go+ 30s preview only" if preview_only else None,
-    )
+    try:
+        return Track(
+            id=track_id,
+            source=TrackSource.SOUNDCLOUD,
+            playback_source="soundcloud",
+            playback_id=clean_url,
+            playback_url=clean_url,
+            title=clean_text(info.get("title"), "Unknown SoundCloud Track"),
+            artist=clean_text(info.get("uploader") or info.get("artist"), "Unknown Artist"),
+            duration_sec=clean_duration(info.get("duration")),
+            artwork_url=clean_url_fn(artwork),
+            source_url=clean_url,
+            exact_match=True,
+            is_preview_only=preview_only,
+            match_note="SoundCloud Go+ 30s preview only" if preview_only else None,
+        )
+    except ValidationError:
+        return None
 
 
 class SoundCloudProvider:
@@ -409,7 +416,9 @@ class SoundCloudProvider:
                 validated = validate_soundcloud_url(str(entry_url))
             except ValueError:
                 return None
-            if not entry.get("title") or not entry.get("duration"):
+            dur = float(entry.get("duration") or 0)
+            lacks_policy = not entry.get("formats") and not entry.get("policy")
+            if not entry.get("title") or dur <= 0 or (lacks_policy and dur <= 32):
                 async with sem:
                     full = await self.get_track_from_url(validated)
                     if full:

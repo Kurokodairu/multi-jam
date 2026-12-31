@@ -1,16 +1,20 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Link2, ListMusic, Loader2, LogIn, LogOut, Plus, Repeat, Trash2 } from "lucide-react";
+import { ArrowLeft, Link2, ListMusic, ListStart, Loader2, LogIn, LogOut, Pause, Play, Plus, Repeat, Trash2 } from "lucide-react";
 import type { PlaylistDetail, PlaylistSummary, SpotifyMe, Track } from "../types";
 import { api, formatTime } from "../lib/api";
+import { canPreviewTrack, trackPreviewKey } from "../lib/useTrackPreview";
 
 const SAVED_PLAYLISTS_KEY = "dj_saved_playlists_v1";
 
 interface Props {
   roomCode: string;
   isHost: boolean;
-  onQueueTrack: (track: Track) => Promise<void>;
+  canControl?: boolean;
+  onQueueTrack: (track: Track, playNext?: boolean) => Promise<void>;
   onSetFallback?: (source: "spotify" | "ytmusic" | "soundcloud", playlistId: string) => Promise<void>;
   onError: (msg: string) => void;
+  previewKey?: string | null;
+  onTogglePreview?: (track: Track) => void;
 }
 
 function sourceDotColor(source: string): string {
@@ -19,7 +23,16 @@ function sourceDotColor(source: string): string {
   return "#ff3333";
 }
 
-export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, onError }: Props) {
+export function PlaylistsPanel({
+  roomCode,
+  isHost,
+  canControl = false,
+  onQueueTrack,
+  onSetFallback,
+  onError,
+  previewKey,
+  onTogglePreview,
+}: Props) {
   const [spotifyMe, setSpotifyMe] = useState<SpotifyMe | null>(null);
   const [spotifyPlaylists, setSpotifyPlaylists] = useState<PlaylistSummary[]>([]);
   const [savedPlaylists, setSavedPlaylists] = useState<PlaylistSummary[]>(() => {
@@ -144,12 +157,41 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
         <div className="divide-y divide-white/8 rounded-xl border border-white/10 bg-[#111115] overflow-hidden">
           {activePlaylist.tracks.map((track, idx) => {
             const busy = addingTrackId === track.id;
+            const previewable = Boolean(onTogglePreview && canPreviewTrack(track));
+            const isPreviewing = previewable && previewKey === trackPreviewKey(track);
             return (
               <div
                 key={`${track.source}:${track.id}:${idx}`}
                 className={`flex items-center gap-2.5 px-3 py-2 ${track.is_preview_only ? "opacity-45" : ""}`}
               >
-                {track.artwork_url ? (
+                {previewable ? (
+                  <button
+                    type="button"
+                    onClick={() => onTogglePreview?.(track)}
+                    title={isPreviewing ? "Stop preview" : "Preview 15s"}
+                    aria-label={isPreviewing ? `Stop preview of ${track.title}` : `Preview ${track.title}`}
+                    className="relative h-10 w-10 rounded-md overflow-hidden shrink-0 bg-[#19191f] group"
+                  >
+                    {track.artwork_url ? (
+                      <img src={track.artwork_url} alt="" loading="lazy" className="h-full w-full object-cover" />
+                    ) : (
+                      <div className="h-full w-full flex items-center justify-center">
+                        <ListMusic className="h-4 w-4 text-zinc-500" />
+                      </div>
+                    )}
+                    <span
+                      className={`absolute inset-0 flex items-center justify-center bg-black/55 transition ${
+                        isPreviewing ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                      }`}
+                    >
+                      {isPreviewing ? (
+                        <Pause className="h-3.5 w-3.5 text-white fill-white" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5 text-white fill-white" />
+                      )}
+                    </span>
+                  </button>
+                ) : track.artwork_url ? (
                   <img
                     src={track.artwork_url}
                     alt=""
@@ -169,22 +211,45 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
                     {track.is_preview_only ? " • Go+ Preview Only" : ""}
                   </div>
                 </div>
-                <button
-                  disabled={busy || track.is_preview_only}
-                  onClick={async () => {
-                    setAddingTrackId(track.id);
-                    try {
-                      await onQueueTrack(track);
-                    } catch (err) {
-                      onError(err instanceof Error ? err.message : "Failed to queue song");
-                    } finally {
-                      setAddingTrackId(null);
-                    }
-                  }}
-                  className="shrink-0 rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-40 p-2 text-white"
-                >
-                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {canControl && (
+                    <button
+                      disabled={busy || track.is_preview_only}
+                      title="Play next"
+                      aria-label={`Play ${track.title} next`}
+                      onClick={async () => {
+                        setAddingTrackId(track.id);
+                        try {
+                          await onQueueTrack(track, true);
+                        } catch (err) {
+                          onError(err instanceof Error ? err.message : "Failed to queue song");
+                        } finally {
+                          setAddingTrackId(null);
+                        }
+                      }}
+                      className="rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-40 p-2 text-zinc-300 hover:text-white"
+                    >
+                      <ListStart className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <button
+                    disabled={busy || track.is_preview_only}
+                    aria-label={`Queue ${track.title}`}
+                    onClick={async () => {
+                      setAddingTrackId(track.id);
+                      try {
+                        await onQueueTrack(track);
+                      } catch (err) {
+                        onError(err instanceof Error ? err.message : "Failed to queue song");
+                      } finally {
+                        setAddingTrackId(null);
+                      }
+                    }}
+                    className="rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-40 p-2 text-white"
+                  >
+                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
               </div>
             );
           })}
@@ -207,7 +272,7 @@ export function PlaylistsPanel({ roomCode, isHost, onQueueTrack, onSetFallback, 
             value={importUrl}
             onChange={(e) => setImportUrl(e.target.value)}
             placeholder="https://open.spotify.com/playlist/..."
-            className="flex-1 rounded-lg border border-white/15 bg-[#070709] px-3 py-2 text-base sm:text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
+            className="flex-1 min-w-0 rounded-lg border border-white/15 bg-[#070709] px-3 py-2 text-base sm:text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
           />
           <button
             type="submit"

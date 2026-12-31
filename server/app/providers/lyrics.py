@@ -134,6 +134,19 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
         words: list[LyricWord] = []
         raw_parts: list[str] = []
 
+        def _append_tail(tail: str) -> None:
+            if not tail:
+                return
+            if tail.strip():
+                raw_parts.append(tail)
+                if words:
+                    words[-1] = words[-1].model_copy(update={"text": words[-1].text + tail})
+            elif any(ch.isspace() for ch in tail):
+                if raw_parts and not raw_parts[-1].endswith(" "):
+                    raw_parts.append(" ")
+                if words and not words[-1].text.endswith(" "):
+                    words[-1] = words[-1].model_copy(update={"text": words[-1].text + " "})
+
         def _walk_span(node: ET.Element, inherit_begin: int | None, inherit_end: int | None) -> None:
             role = _ttm_role(node)
             if role in ("x-roman", "x-translation", "x-bg"):
@@ -145,7 +158,7 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
             if w_end is None:
                 w_end = inherit_end
 
-            child_spans = [c for c in node if _local_tag(c.tag) == "span"]
+            child_spans = [c for c in node if _local_tag(c.tag) in ("span", "br")]
             if child_spans:
                 if node.text and node.text.strip():
                     raw_parts.append(node.text)
@@ -158,25 +171,21 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
                             )
                         )
                 for c in child_spans:
-                    _walk_span(c, w_begin, w_end)
-                    tail = c.tail or ""
-                    if tail.strip():
-                        raw_parts.append(tail)
-                        if words:
-                            words[-1] = words[-1].model_copy(update={"text": words[-1].text + tail})
-                    elif tail and tail[0].isspace() and words and not words[-1].text.endswith(" "):
-                        words[-1] = words[-1].model_copy(update={"text": words[-1].text + " "})
+                    if _local_tag(c.tag) == "br":
+                        _append_tail(" ")
+                    else:
+                        _walk_span(c, w_begin, w_end)
+                    _append_tail(c.tail or "")
                 return
 
             text = node.text or ""
-            tail = node.tail or ""
             if text.strip():
-                piece = text + (" " if tail and tail[0].isspace() else "")
-                raw_parts.append(piece)
+                # Caller handles node.tail uniformly so spaces are never doubled or dropped from raw_parts
+                raw_parts.append(text)
                 if w_begin is not None:
                     words.append(
                         LyricWord(
-                            text=piece,
+                            text=text,
                             start_ms=w_begin,
                             end_ms=w_end if (w_end is not None and w_end >= w_begin) else w_begin + 250,
                         )
@@ -186,18 +195,19 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
             raw_parts.append(elem.text)
 
         for child in elem:
-            if _local_tag(child.tag) != "span":
+            ctag = _local_tag(child.tag)
+            if ctag == "br":
+                _append_tail(" ")
+                _append_tail(child.tail or "")
+                continue
+            if ctag != "span":
+                _append_tail(child.tail or "")
                 continue
             if _ttm_role(child) in ("x-roman", "x-translation", "x-bg"):
+                _append_tail(child.tail or "")
                 continue
             _walk_span(child, None, None)
-            tail = child.tail or ""
-            if tail.strip():
-                raw_parts.append(tail)
-                if words:
-                    words[-1] = words[-1].model_copy(update={"text": words[-1].text + tail})
-            elif tail and tail[0].isspace() and words and not words[-1].text.endswith(" "):
-                words[-1] = words[-1].model_copy(update={"text": words[-1].text + " "})
+            _append_tail(child.tail or "")
 
         full_text = " ".join("".join(raw_parts).split()).strip()
         if not full_text:
@@ -205,6 +215,12 @@ def parse_ttml(xml_text: str, duration_sec: float = 0.0) -> LyricsResponse | Non
 
         if words:
             has_word_sync = True
+            # Include any leading untimed <p> text so active word-sync rendering matches full_text
+            if elem.text and elem.text.strip():
+                lead = elem.text.strip() + " "
+                words[0] = words[0].model_copy(
+                    update={"text": lead + words[0].text.lstrip()}
+                )
             # Trim trailing whitespace on the final word for tidy rendering
             words[-1] = words[-1].model_copy(update={"text": words[-1].text.rstrip()})
             start_ms = p_begin if p_begin is not None else words[0].start_ms
@@ -265,7 +281,8 @@ def parse_lrc(lrc_text: str, source: str = "lrclib") -> LyricsResponse | None:
                 ms = int(frac) * 10
             else:
                 ms = int(frac[:3])
-            start_ms = max(0, (mins * 60 + secs) * 1000 + ms + offset_ms)
+            # Per LRC spec, positive [offset:+N] shifts lyrics earlier (timestamp - offset_ms)
+            start_ms = max(0, (mins * 60 + secs) * 1000 + ms - offset_ms)
             lines.append(LyricLine(text=text, start_ms=start_ms))
 
     if not lines:
@@ -319,6 +336,25 @@ class LyricsProvider:
         if self._client and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
+
+    def is_cached(
+        self,
+        title: str,
+        artist: str = "",
+        duration_sec: float = 0.0,
+        video_id: str | None = None,
+    ) -> bool:
+        clean_vid = (video_id or "").strip()
+        if not _VIDEO_ID_RE.fullmatch(clean_vid):
+            clean_vid = ""
+        norm_title = " ".join(title.strip().lower().split())
+        norm_artist = " ".join(artist.strip().lower().split())
+        if not norm_title:
+            return True
+        dur_bucket = int(round(max(0.0, duration_sec) / 5.0))
+        key = (clean_vid, norm_title, norm_artist, dur_bucket)
+        cached = self._cache.get(key)
+        return bool(cached and cached[0] > time.monotonic())
 
     async def get_lyrics(
         self,
@@ -519,7 +555,9 @@ class LyricsProvider:
 
                 chosen = best_synced or best_plain
                 if chosen:
-                    return self._parse_lrclib_item(chosen), False
+                    parsed = self._parse_lrclib_item(chosen)
+                    if parsed and parsed.found:
+                        return parsed, False
             except Exception as exc:
                 had_error = True
                 logger.debug("LRCLIB /search failed: %s", exc)

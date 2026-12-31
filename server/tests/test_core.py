@@ -854,13 +854,17 @@ def test_lyrics_enhancements_and_shielded_inflight(monkeypatch):
     assert _artist_candidates("Earth, Wind & Fire") == ["Earth, Wind & Fire", "Earth"]
     assert _artist_candidates("Tyler, The Creator") == ["Tyler, The Creator", "Tyler"]
 
-    # LRC [offset:ms] applies to all timestamps (clamped >= 0)
+    # LRC [offset:ms] applies per LRC spec (+N shifts earlier, -N shifts later, clamped >= 0)
     lrc = "[offset:500]\n[00:01.00] First\n[00:05.00] Second\n"
     res = parse_lrc(lrc)
     assert res is not None
-    assert [ln.start_ms for ln in res.lines] == [1500, 5500]
+    assert [ln.start_ms for ln in res.lines] == [500, 4500]
+    lrc_neg = "[offset:-500]\n[00:01.00] First\n[00:05.00] Second\n"
+    res_neg = parse_lrc(lrc_neg)
+    assert res_neg is not None
+    assert [ln.start_ms for ln in res_neg.lines] == [1500, 5500]
 
-    # TTML nested spans skip x-roman / x-bg and keep trailing punctuation
+    # TTML nested spans skip x-roman / x-bg, preserve spaces after nested spans, avoid doubled spaces, and keep <br/> tails
     ttml = """
     <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
       <body>
@@ -869,6 +873,11 @@ def test_lyrics_enhancements_and_shielded_inflight(monkeypatch):
             <span begin="0:01.000" end="0:01.500">Hello</span>, <span begin="0:01.600" end="0:02.000">world<span ttm:role="x-roman">ignored</span></span>!
             <span ttm:role="x-bg">backing</span>
           </p>
+          <p begin="0:04.000" end="0:06.000">
+            <span begin="0:04.000" end="0:04.500"><span begin="0:04.000" end="0:04.250">Hel</span><span begin="0:04.250" end="0:04.500">lo</span></span> <span begin="0:04.600" end="0:05.000">world</span>
+          </p>
+          <p begin="0:07.000" end="0:09.000">Line one<br/>Line two</p>
+          <p begin="0:10.000" end="0:12.000"><span begin="0:10.000" end="0:10.500">One</span> , <span begin="0:10.600" end="0:11.000">two</span></p>
         </div>
       </body>
     </tt>
@@ -878,6 +887,9 @@ def test_lyrics_enhancements_and_shielded_inflight(monkeypatch):
     assert t_res.lines[0].text == "Hello, world!"
     assert "ignored" not in t_res.lines[0].text
     assert "backing" not in t_res.lines[0].text
+    assert t_res.lines[1].text == "Hello world"
+    assert t_res.lines[2].text == "Line one Line two"
+    assert "  " not in t_res.lines[3].words[0].text
 
     # Shielded shared in-flight fetch survives one caller cancelling
     async def _run():
@@ -917,8 +929,260 @@ def test_matcher_folds_curly_apostrophes():
 
 
 def test_ffmpeg_cmd_uses_nostats_and_negative_silence_regex():
-    from app.audio.engine import _SILENCE_START_RE
+    from app.audio.engine import _SILENCE_END_RE, _SILENCE_START_RE, soft_limit_float32
 
     m = _SILENCE_START_RE.search("[silencedetect @ 0x1] silence_start: -0.0416667")
     assert m is not None
-    assert float(m.group(1)) <= 0.15
+    assert float(m.group(1)) <= 0.05
+
+    m_sci = _SILENCE_START_RE.search("[silencedetect @ 0x1] silence_start: 2.08333e-05")
+    assert m_sci is not None
+    assert float(m_sci.group(1)) < 0.001
+
+    m_end_neg = _SILENCE_END_RE.search("[silencedetect @ 0x1] silence_end: -0.00495833")
+    assert m_end_neg is not None
+    assert float(m_end_neg.group(1)) < 0.0
+
+    # Soft-knee limiter keeps hot summed kicks strictly within int16 range
+    hot = np.array([37010.0, -37010.0, 12000.0, -12000.0], dtype=np.float32)
+    limited = soft_limit_float32(hot)
+    assert limited[0] < 32767.0 and limited[1] > -32768.0
+    assert abs(limited[2] - 12000.0) < 0.01
+
+
+def test_rate_limit_blocks_xff_testclient_spoof_and_uses_rightmost_public_ip():
+    from starlette.requests import Request
+    from fastapi import HTTPException
+    import app.main as main_mod
+
+    def _req(peer_host: str, xff: str | None = None) -> Request:
+        headers = [(b"x-forwarded-for", xff.encode())] if xff else []
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/search",
+            "headers": headers,
+            "client": (peer_host, 12345),
+        }
+        return Request(scope)
+
+    main_mod._RATE_BUCKETS.clear()
+    # Remote peer sending X-Forwarded-For: testclient MUST still be rate-limited
+    r_spoof = _req("9.9.9.9", "testclient")
+    main_mod._rate_limit(r_spoof, "test_spoof", limit=1, window_sec=60.0)
+    with pytest.raises(HTTPException) as exc_info:
+        main_mod._rate_limit(r_spoof, "test_spoof", limit=1, window_sec=60.0)
+    assert exc_info.value.status_code == 429
+
+    # Trusted proxy picks rightmost non-private IP, ignoring spoofed leftmost value (use real public IPs, not RFC 5737)
+    r_proxy = _req("127.0.0.1", "1.1.1.1, 8.8.8.8, 10.0.0.2")
+    assert main_mod._client_ip(r_proxy) == "8.8.8.8"
+    main_mod._RATE_BUCKETS.clear()
+
+
+@pytest.mark.asyncio
+async def test_fallback_restarts_prep_and_endless_vibe(monkeypatch):
+    from app.rooms import PartyRoom
+    from app.providers import ytmusic as ytm_mod
+
+    room = PartyRoom(code="FBV1", host_name="DJ")
+    tracks = [
+        Track(id="aa111111111", source=TrackSource.YTMUSIC, playback_source="ytmusic", playback_id="aa111111111", title="T1", artist="A", duration_sec=180),
+        Track(id="bb222222222", source=TrackSource.YTMUSIC, playback_source="ytmusic", playback_id="bb222222222", title="T2", artist="A", duration_sec=180),
+    ]
+    await room.set_fallback_playlist("List", TrackSource.YTMUSIC, tracks, shuffle=False)
+    assert room._fallback_prep_task is not None
+    # Toggling shuffle must immediately create a brand-new prep task (never silently skip)
+    await room.set_fallback_shuffle(True)
+    assert room._fallback_prep_task is not None
+    await asyncio.sleep(0.05)
+    assert room._fallback_next_item is not None
+
+    # Endless Vibe seeds from history and skips already-played tracks
+    async def fake_recs(vid: str, limit: int = 18):
+        assert vid == "aa111111111"
+        return [tracks[0], tracks[1]]
+
+    monkeypatch.setattr(ytm_mod.ytmusic_provider, "get_recommendations", fake_recs)
+    room.history.appendleft(
+        QueueItem(queue_item_id="h1", track=tracks[0], added_by="DJ", added_by_id=room.host_id, added_at=0.0)
+    )
+    await room.set_fallback_vibe()
+    await asyncio.sleep(0.05)
+    assert room._fallback_next_item is not None
+    assert room._fallback_next_item.track.id == "bb222222222"
+    assert room.to_state().fallback is not None
+    assert room.to_state().fallback.mode == "vibe"
+    await room.stop()
+
+
+@pytest.mark.asyncio
+async def test_download_stream_respects_pipe_stopped_cap(tmp_path: Path):
+    import sys
+
+    deck = AudioDeck(
+        QueueItem(
+            queue_item_id="qcap",
+            track=Track(id="00000000009", source=TrackSource.YTMUSIC, title="Cap", artist="A", duration_sec=200),
+            added_by="A",
+            added_by_id="m",
+            added_at=0.0,
+        )
+    )
+    deck._pipe_stopped = True
+    deck._ytdlp_proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import sys; sys.stdout.write('z'*40000); sys.stdout.flush()",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    target = tmp_path / "cap.audio"
+    await deck._download_stream(target)
+    assert deck._raw_chunks == []
+    assert deck._raw_bytes == 0
+    assert target.exists()
+    await deck.close()
+
+
+@pytest.mark.asyncio
+async def test_skip_does_not_double_skip_when_active_changes_during_preload(tmp_path: Path):
+    wav1 = _make_tone(tmp_path / "s1.wav", 440, 2)
+    wav2 = _make_tone(tmp_path / "s2.wav", 660, 4)
+
+    async def resolver(track: Track):
+        return (str(wav1 if track.id == "t1111111111" else wav2), {})
+
+    it1 = QueueItem(queue_item_id="q1", track=Track(id="t1111111111", source=TrackSource.YTMUSIC, playback_source="ytmusic", playback_id="t1111111111", title="S1", artist="A", duration_sec=2), added_by="H", added_by_id="m", added_at=0.0)
+    it2 = QueueItem(queue_item_id="q2", track=Track(id="t2222222222", source=TrackSource.YTMUSIC, playback_source="ytmusic", playback_id="t2222222222", title="S2", artist="A", duration_sec=4), added_by="H", added_by_id="m", added_at=1.0)
+    queue = [it2]
+    engine = CrossfadeAudioEngine(
+        room_code="DBL1",
+        peek_next_item=lambda: queue[0] if queue else None,
+        pop_item_by_id=lambda qid: queue.pop(0) if queue and queue[0].queue_item_id == qid else None,
+        on_track_finished=lambda _it: None,
+        notify_state_change=lambda: None,
+        source_resolver=resolver,
+    )
+    await engine.start()
+    try:
+        d1 = AudioDeck(it1, resolver=resolver)
+        await d1.start()
+        assert await d1.wait_ready(timeout=5.0) is True
+        engine._active = d1
+
+        async def _swap_during_preload():
+            await asyncio.sleep(0.05)
+            d2 = AudioDeck(it2, resolver=resolver)
+            await d2.start()
+            await d2.wait_ready(timeout=5.0)
+            engine._active = d2
+            await d1.close()
+
+        # Simulate preload task where _active naturally advances to it2 while skip() waits
+        engine._preload_task = asyncio.create_task(_swap_during_preload())
+        skipped = await engine.skip()
+        assert skipped is False
+        assert engine._active is not None and engine._active.item.queue_item_id == "q2"
+    finally:
+        await engine.stop()
+
+
+def test_ws_first_frame_auth_close_codes_headers_and_whep_body_limit():
+    from starlette.websockets import WebSocketDisconnect
+    import app.main as main_mod
+
+    with TestClient(app) as client:
+        # Global security headers present on API/SPA responses
+        h = client.get("/api/health")
+        assert h.headers.get("x-content-type-options") == "nosniff"
+        assert h.headers.get("x-frame-options") == "DENY"
+        assert h.headers.get("referrer-policy") == "no-referrer"
+        assert "worker-src 'self' blob:" in (h.headers.get("content-security-policy") or "")
+
+        # Pre-accept vs post-accept custom close code 4404 must survive to client
+        with client.websocket_connect("/ws/ZZZZ?viewer=1") as ws:
+            with pytest.raises(WebSocketDisconnect) as exc4404:
+                ws.receive_text()
+            assert exc4404.value.code == 4404
+
+        created = client.post("/api/rooms", json={"host_name": "DJ"})
+        code = created.json()["room"]["room_code"]
+        token = created.json()["member_token"]
+        host_id = created.json()["member_id"]
+
+        # Bad auth via first-frame JSON receives exact close code 4401
+        with client.websocket_connect(f"/ws/{code}?ticks=1") as ws:
+            ws.send_json({"type": "auth", "token": "bad", "name": "Nope"})
+            with pytest.raises(WebSocketDisconnect) as exc4401:
+                ws.receive_text()
+            assert exc4401.value.code == 4401
+
+        # Valid auth via first-frame JSON succeeds without token in URL query string
+        with client.websocket_connect(f"/ws/{code}?ticks=1") as ws:
+            ws.send_json({"type": "auth", "token": token, "name": "DJ"})
+            state = ws.receive_json()
+            me = next(m for m in state["members"] if m["user_id"] == host_id)
+            assert me["online"] is True
+
+        # WHEP rejects oversized Content-Length before buffering
+        orig_mtx = main_mod.settings.enable_mediamtx
+        main_mod.settings.enable_mediamtx = True
+        try:
+            r_big = client.post(
+                f"/api/rooms/{code}/whep",
+                content=b"a" * (main_mod._WHEP_MAX_BODY_BYTES + 100),
+                headers={"Content-Type": "application/sdp"},
+            )
+            assert r_big.status_code == 413
+        finally:
+            main_mod.settings.enable_mediamtx = orig_mtx
+
+
+@pytest.mark.asyncio
+async def test_crowd_control_vote_toggle_clear_and_kick():
+    from app.rooms import PartyRoom
+
+    room = PartyRoom(code="CRWD", host_name="Host")
+    g1_id, g1_tok = room.register_member("Guest1")
+    g2_id, _ = room.register_member("Guest2")
+    room.members[room.host_id].online = True
+    room.members[g1_id].online = True
+    room.members[g2_id].online = True
+
+    t1 = Track(id="cc111111111", source=TrackSource.YTMUSIC, playback_source="ytmusic", playback_id="cc111111111", title="One", artist="A", duration_sec=120)
+    t2 = Track(id="cc222222222", source=TrackSource.YTMUSIC, playback_source="ytmusic", playback_id="cc222222222", title="Two", artist="A", duration_sec=120)
+    await room.add_track(t1, g1_id)
+    await room.add_track(t2, g2_id)
+
+    # Simulate active track so vote_skip toggles cleanly
+    cur = QueueItem(queue_item_id="cur1", track=Track(id="cc000000000", source=TrackSource.YTMUSIC, title="Now", artist="A", duration_sec=120), added_by="Host", added_by_id=room.host_id, added_at=0.0)
+    from types import SimpleNamespace
+    room.engine._active = SimpleNamespace(item=cur, position_sec=1.0, duration_sec=120.0, remaining_sec=119.0)  # type: ignore[assignment]
+    assert await room.vote_skip(g1_id) is False
+    assert g1_id in cur.skip_votes
+    # Second tap un-votes!
+    assert await room.vote_skip(g1_id) is False
+    assert g1_id not in cur.skip_votes
+
+    # Kick revokes token and purges queued tracks by default
+    await room.kick_member(g1_id, room.host_id)
+    assert room.authenticate_token(g1_tok) is None
+    assert g1_id not in room.members
+    assert [it.added_by_id for it in room.queue] == [g2_id]
+
+    # Clear queue empties everything for host
+    removed = await room.clear_queue(room.host_id)
+    assert removed == 1
+    assert room.queue == []
+    room.engine._active = None
+    await room.stop()
+
+
+@pytest.mark.asyncio
+async def test_measure_static_gain_db_writes_sidecar(tmp_path: Path):
+    from app.audio.engine import _lufs_cache_path, _measure_static_gain_db, _read_cached_gain_db
+
+    wav = _make_tone(tmp_path / "lufs.wav", 440, duration=2)
+    gain = await _measure_static_gain_db(wav, save_sidecar=wav)
+    assert gain is not None
+    assert -14.0 <= gain <= 10.0
+    assert _lufs_cache_path(wav).is_file()
+    assert _read_cached_gain_db(wav) == round(gain, 2)

@@ -22,6 +22,7 @@ export class ScreenWakeLock {
   private sentinel: WakeLockSentinelLike | null = null;
   private visibilityHandler: (() => void) | null = null;
   private active = false;
+  private requesting = false;
 
   async acquire(): Promise<void> {
     this.active = true;
@@ -37,19 +38,27 @@ export class ScreenWakeLock {
   }
 
   private async request(): Promise<void> {
+    if (this.requesting || !this.active) return;
     try {
       const nav = navigator as Navigator & {
         wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
       };
       if (!nav.wakeLock) return;
       if (this.sentinel && !this.sentinel.released) return;
+      this.requesting = true;
       const sentinel = await nav.wakeLock.request("screen");
+      if (!this.active) {
+        sentinel.release().catch(() => {});
+        return;
+      }
       this.sentinel = sentinel;
       sentinel.addEventListener?.("release", () => {
         if (this.sentinel === sentinel) this.sentinel = null;
       });
     } catch {
       // Wake Lock is best-effort (unsupported or blocked when backgrounded)
+    } finally {
+      this.requesting = false;
     }
   }
 
@@ -83,10 +92,22 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+export class SupersededError extends Error {
+  constructor() {
+    super("Connection superseded");
+    this.name = "SupersededError";
+  }
+}
+
+export function isSupersededError(err: unknown): boolean {
+  return err instanceof SupersededError || (err instanceof Error && err.message === "Connection superseded");
+}
+
 // Remember unreachable WebRTC (e.g. outside LAN with UDP 8189 blocked) for 5 min so reconnects skip straight to HLS/MP3
 const WEBRTC_COOLDOWN_MS = 5 * 60 * 1000;
+// Valid 8-sample 8kHz mono PCM silent WAV so iOS Safari/WebKit unlocks audio playback reliably
 const SILENT_WAV_URI =
-  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+  "data:audio/wav;base64,UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 export class PartyAudioReceiver {
   private audioEl: HTMLAudioElement;
@@ -95,8 +116,11 @@ export class PartyAudioReceiver {
   private hls: Hls | null = null;
   private opSeq = 0;
   private onUnexpectedDrop?: (reason: string) => void;
+  private onExternalPause?: (paused: boolean) => void;
   private audioListenersAttached = false;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private connectAbortCtrl: AbortController | null = null;
+  private pendingIceReject: ((err: Error) => void) | null = null;
   private lastTime = 0;
   private stalledTicks = 0;
   private wakeLock = new ScreenWakeLock();
@@ -108,10 +132,15 @@ export class PartyAudioReceiver {
   private dropNotified = false;
   public activeTransport: ActiveTransport = "off";
 
-  constructor(audioEl: HTMLAudioElement, onUnexpectedDrop?: (reason: string) => void) {
+  constructor(
+    audioEl: HTMLAudioElement,
+    onUnexpectedDrop?: (reason: string) => void,
+    onExternalPause?: (paused: boolean) => void
+  ) {
     this.audioEl = audioEl;
     this.audioEl.preload = "none";
     this.onUnexpectedDrop = onUnexpectedDrop;
+    this.onExternalPause = onExternalPause;
   }
 
   public isBoundTo(el: HTMLAudioElement): boolean {
@@ -124,6 +153,14 @@ export class PartyAudioReceiver {
 
   public getWebRtcLatencyMs(): number | null {
     return this.webrtcLatencyMs;
+  }
+
+  public getHlsLatencyMs(): number | null {
+    const lat = this.hls?.latency;
+    if (typeof lat === "number" && Number.isFinite(lat) && lat > 0) {
+      return Math.round(lat * 1000);
+    }
+    return null;
   }
 
   private notifyDrop(reason: string): void {
@@ -155,6 +192,7 @@ export class PartyAudioReceiver {
         } else if (
           report.type === "candidate-pair" &&
           report.state === "succeeded" &&
+          report.nominated === true &&
           typeof report.currentRoundTripTime === "number"
         ) {
           rttSec = report.currentRoundTripTime;
@@ -224,6 +262,16 @@ export class PartyAudioReceiver {
     };
     this.audioEl.addEventListener("error", handleDrop("Audio element error"));
     this.audioEl.addEventListener("ended", handleDrop("Audio stream ended"));
+    this.audioEl.addEventListener("pause", () => {
+      if (this.activeTransport !== "off" && !this.isConnecting && !this.dropNotified) {
+        this.onExternalPause?.(true);
+      }
+    });
+    this.audioEl.addEventListener("play", () => {
+      if (this.activeTransport !== "off" && !this.isConnecting) {
+        this.onExternalPause?.(false);
+      }
+    });
   }
 
   private primeAudioElement(): void {
@@ -247,10 +295,9 @@ export class PartyAudioReceiver {
     const myOp = ++this.opSeq;
     this.isConnecting = true;
     this.dropNotified = false;
-    await this.disconnectInternal();
+    // Stay 100% synchronous before primeAudioElement() so mobile Safari keeps the user gesture token
+    this.disconnectInternal();
     this.attachAudioWatchers();
-
-    // Prime synchronously before any await so fallback transports keep user activation on mobile
     this.primeAudioElement();
 
     const ios = isIOSDevice();
@@ -276,10 +323,11 @@ export class PartyAudioReceiver {
     let lastError: unknown = null;
     try {
       for (const mode of order) {
-        if (myOp !== this.opSeq) throw new Error("Connection superseded");
+        if (myOp !== this.opSeq) throw new SupersededError();
         try {
           if (mode === "webrtc" && endpoints.whep) {
             await this.startWebRTC(endpoints.whep, myOp);
+            if (myOp !== this.opSeq) throw new SupersededError();
             this.webrtcFailedUntil = 0;
             this.activeTransport = "webrtc";
             this.isConnecting = false;
@@ -288,13 +336,15 @@ export class PartyAudioReceiver {
           }
           if (mode === "hls" && endpoints.hls) {
             await this.startHLS(endpoints.hls, myOp);
+            if (myOp !== this.opSeq) throw new SupersededError();
             this.activeTransport = "hls";
             this.isConnecting = false;
             this.startWatchdog();
             return "hls";
           }
           if (mode === "mp3") {
-            await this.startMP3(endpoints.mp3);
+            await this.startMP3(endpoints.mp3, myOp);
+            if (myOp !== this.opSeq) throw new SupersededError();
             this.activeTransport = "mp3";
             this.isConnecting = false;
             this.startWatchdog();
@@ -302,12 +352,14 @@ export class PartyAudioReceiver {
           }
         } catch (err) {
           // A newer connect/disconnect owns the audio element now; don't tear it down
-          if (myOp !== this.opSeq) throw err;
-          if (mode === "webrtc" && preferred === "auto") {
+          if (myOp !== this.opSeq || isSupersededError(err)) throw err;
+          const isTransient = Boolean((err as { transient?: boolean })?.transient);
+          const isNotAllowed = err instanceof Error && err.name === "NotAllowedError";
+          if (mode === "webrtc" && preferred === "auto" && !isTransient && !isNotAllowed) {
             this.webrtcFailedUntil = Date.now() + WEBRTC_COOLDOWN_MS;
           }
           lastError = err;
-          await this.disconnectInternal();
+          this.disconnectInternal();
         }
       }
     } finally {
@@ -328,12 +380,15 @@ export class PartyAudioReceiver {
 
     let remoteStream: MediaStream | null = null;
     pc.ontrack = (ev) => {
+      if (opId !== this.opSeq) return;
       remoteStream = ev.streams[0] || new MediaStream([ev.track]);
       this.audioEl.srcObject = remoteStream;
     };
 
     const offer = await pc.createOffer();
+    if (opId !== this.opSeq) throw new SupersededError();
     await pc.setLocalDescription(offer);
+    if (opId !== this.opSeq) throw new SupersededError();
 
     await new Promise<void>((resolve) => {
       if (pc.iceGatheringState === "complete") {
@@ -348,8 +403,10 @@ export class PartyAudioReceiver {
         }
       };
     });
+    if (opId !== this.opSeq) throw new SupersededError();
 
     const ctrl = new AbortController();
+    this.connectAbortCtrl = ctrl;
     const res = await withTimeout(
       fetch(whepUrl, {
         method: "POST",
@@ -357,41 +414,66 @@ export class PartyAudioReceiver {
         body: pc.localDescription?.sdp || offer.sdp,
         signal: ctrl.signal,
       }),
-      3500,
+      4500,
       "WHEP offer"
     ).catch((e) => {
       ctrl.abort();
-      throw e;
+      if (opId !== this.opSeq) throw new SupersededError();
+      const err = e instanceof Error ? e : new Error("WHEP offer failed");
+      (err as { transient?: boolean }).transient = true;
+      throw err;
     });
+    if (this.connectAbortCtrl === ctrl) this.connectAbortCtrl = null;
+    if (opId !== this.opSeq) {
+      const loc = res.headers.get("Location");
+      if (loc) fetch(loc, { method: "DELETE" }).catch(() => {});
+      throw new SupersededError();
+    }
 
     if (!res.ok) {
-      throw new Error(`WHEP failed (${res.status})`);
+      const err = new Error(`WHEP failed (${res.status})`) as Error & { transient?: boolean };
+      if ([404, 502, 503, 504].includes(res.status)) err.transient = true;
+      throw err;
     }
     this.whepSessionUrl = res.headers.get("Location");
     const answerSdp = await res.text();
+    if (opId !== this.opSeq) throw new SupersededError();
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    if (opId !== this.opSeq) throw new SupersededError();
 
-    // Start ICE connectivity timer after SDP answer arrives (never leaks unhandled rejections)
+    // Start ICE connectivity timer after SDP answer arrives (aborted cleanly by disconnectInternal)
     if (pc.connectionState !== "connected") {
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("WebRTC ICE connect timeout")), 3200);
+        const timer = setTimeout(() => {
+          if (this.pendingIceReject === abortIce) this.pendingIceReject = null;
+          reject(new Error("WebRTC ICE connect timeout"));
+        }, 3200);
+        const abortIce = (err: Error) => {
+          clearTimeout(timer);
+          if (this.pendingIceReject === abortIce) this.pendingIceReject = null;
+          reject(err);
+        };
+        this.pendingIceReject = abortIce;
         pc.onconnectionstatechange = () => {
           if (pc.connectionState === "connected") {
             clearTimeout(timer);
+            if (this.pendingIceReject === abortIce) this.pendingIceReject = null;
             resolve();
           } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
             clearTimeout(timer);
+            if (this.pendingIceReject === abortIce) this.pendingIceReject = null;
             reject(new Error(`WebRTC ${pc.connectionState}`));
           }
         };
       });
     }
 
-    if (opId !== this.opSeq) throw new Error("Connection superseded");
+    if (opId !== this.opSeq) throw new SupersededError();
     if (remoteStream && this.audioEl.srcObject !== remoteStream) {
       this.audioEl.srcObject = remoteStream;
     }
     await withTimeout(this.audioEl.play(), 4000, "WebRTC audio play");
+    if (opId !== this.opSeq) throw new SupersededError();
 
     // Monitor ongoing disconnects after initial connection succeeds
     pc.onconnectionstatechange = () => {
@@ -412,11 +494,12 @@ export class PartyAudioReceiver {
     if (isApple && this.audioEl.canPlayType("application/vnd.apple.mpegurl")) {
       this.audioEl.src = hlsUrl;
       await withTimeout(this.audioEl.play(), 6500, "Safari LL-HLS play");
+      if (opId !== this.opSeq) throw new SupersededError();
       return;
     }
     // Use hls.light (drops EME/subtitles/alt-audio not needed for unencrypted AAC LL-HLS)
     const { default: Hls } = await import("hls.js/light");
-    if (opId !== this.opSeq) throw new Error("Connection superseded");
+    if (opId !== this.opSeq) throw new SupersededError();
     if (Hls.isSupported()) {
       const hls = new Hls({
         lowLatencyMode: true,
@@ -425,21 +508,34 @@ export class PartyAudioReceiver {
       });
       this.hls = hls;
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("HLS load timeout")), 6000);
+        const timer = setTimeout(() => {
+          if (this.pendingIceReject === abortHls) this.pendingIceReject = null;
+          reject(new Error("HLS load timeout"));
+        }, 6500);
+        const abortHls = (err: Error) => {
+          clearTimeout(timer);
+          if (this.pendingIceReject === abortHls) this.pendingIceReject = null;
+          reject(err);
+        };
+        this.pendingIceReject = abortHls;
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           clearTimeout(timer);
+          if (this.pendingIceReject === abortHls) this.pendingIceReject = null;
           resolve();
         });
         hls.on(Hls.Events.ERROR, (_ev, data) => {
           if (data.fatal) {
             clearTimeout(timer);
+            if (this.pendingIceReject === abortHls) this.pendingIceReject = null;
             reject(new Error(data.details || "Fatal HLS error"));
           }
         });
         hls.loadSource(hlsUrl);
         hls.attachMedia(this.audioEl);
       });
+      if (opId !== this.opSeq) throw new SupersededError();
       await withTimeout(this.audioEl.play(), 5000, "HLS play");
+      if (opId !== this.opSeq) throw new SupersededError();
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (data.fatal && this.activeTransport === "hls") {
           this.notifyDrop(`HLS fatal: ${data.details}`);
@@ -450,24 +546,40 @@ export class PartyAudioReceiver {
     throw new Error("HLS not supported in this browser");
   }
 
-  private async startMP3(mp3Url: string): Promise<void> {
+  private async startMP3(mp3Url: string, opId: number): Promise<void> {
     this.audioEl.srcObject = null;
     const sep = mp3Url.includes("?") ? "&" : "?";
     this.audioEl.src = `${mp3Url}${sep}t=${Date.now()}`;
+    if (opId !== this.opSeq) throw new SupersededError();
     await withTimeout(this.audioEl.play(), 6000, "Direct MP3 play");
+    if (opId !== this.opSeq) throw new SupersededError();
   }
 
-  async disconnect(): Promise<void> {
+  disconnectSync(): void {
     ++this.opSeq;
     this.isConnecting = false;
     this.dropNotified = false;
-    await this.disconnectInternal();
+    this.disconnectInternal();
   }
 
-  private async disconnectInternal(): Promise<void> {
+  async disconnect(): Promise<void> {
+    this.disconnectSync();
+  }
+
+  private disconnectInternal(): void {
     this.stopWatchdog();
     this.activeTransport = "off";
     this.webrtcLatencyMs = null;
+    if (this.connectAbortCtrl) {
+      const c = this.connectAbortCtrl;
+      this.connectAbortCtrl = null;
+      c.abort();
+    }
+    if (this.pendingIceReject) {
+      const rejectFn = this.pendingIceReject;
+      this.pendingIceReject = null;
+      rejectFn(new SupersededError());
+    }
     this.audioEl.pause();
     this.audioEl.srcObject = null;
     this.audioEl.removeAttribute("src");

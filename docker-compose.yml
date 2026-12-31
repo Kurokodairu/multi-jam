@@ -19,8 +19,15 @@ services:
       com.centurylinklabs.watchtower.enable: "false"
     restart: unless-stopped
     logging: *default-logging
+    # ~200 MB per playing room; if this is hit the whole app restarts, so keep it generous
+    mem_limit: ${APP_MEM_LIMIT:-4g}
+    pids_limit: 2048  # threads count too: ~30 per open room before any song is decoded
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "${APP_PORT:-8080}:8080"
+      - "${APP_BIND_HOST:-0.0.0.0}:${APP_PORT:-8080}:8080"
     env_file:
       - path: .env
         required: false
@@ -45,13 +52,21 @@ services:
       com.centurylinklabs.watchtower.enable: "false"
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 512m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "${WEBRTC_UDP_PORT:-8189}:8189/udp"
-      - "${WEBRTC_TCP_PORT:-8189}:8189/tcp"
+      - "${WEBRTC_UDP_PORT:-8189}:${WEBRTC_UDP_PORT:-8189}/udp"
+      - "${WEBRTC_TCP_PORT:-8189}:${WEBRTC_TCP_PORT:-8189}/tcp"
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
     environment:
       - MTX_WEBRTCADDITIONALHOSTS=${PUBLIC_HOST:-}
+      - MTX_WEBRTCLOCALUDPADDRESS=:${WEBRTC_UDP_PORT:-8189}
+      - MTX_WEBRTCLOCALTCPADDRESS=:${WEBRTC_TCP_PORT:-8189}
 
   bgutil-provider:
     image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
@@ -61,6 +76,12 @@ services:
       com.centurylinklabs.watchtower.enable: "false"
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: 512m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     init: true
 
 volumes:

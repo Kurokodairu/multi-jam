@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { Check, Copy, Crown, Users, X } from "lucide-react";
 import type { RoomState } from "../types";
+import { copyText } from "../lib/copyText";
 
 interface Props {
   room: RoomState;
@@ -9,29 +10,26 @@ interface Props {
   isHost: boolean;
   onTransferHost: (memberId: string) => void;
   onClaimHost: () => void;
+  onClearMemberTracks?: (memberId: string) => void;
+  onKickMember?: (memberId: string) => void;
   onClose: () => void;
 }
 
-function legacyCopyText(text: string): boolean {
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-export function QrModal({ room, memberId, isHost, onTransferHost, onClaimHost, onClose }: Props) {
+export function QrModal({
+  room,
+  memberId,
+  isHost,
+  onTransferHost,
+  onClaimHost,
+  onClearMemberTracks,
+  onKickMember,
+  onClose,
+}: Props) {
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
+  const [confirmKickId, setConfirmKickId] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const kickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const joinUrl = `${window.location.origin}/?room=${room.room_code}`;
 
   useEffect(() => {
@@ -39,24 +37,20 @@ export function QrModal({ room, memberId, isHost, onTransferHost, onClaimHost, o
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (kickTimerRef.current) clearTimeout(kickTimerRef.current);
+    };
   }, [onClose]);
 
   const copyLink = async () => {
-    let ok = false;
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(joinUrl);
-        ok = true;
-      } else {
-        ok = legacyCopyText(joinUrl);
-      }
-    } catch {
-      ok = legacyCopyText(joinUrl);
-    }
+    const ok = await copyText(joinUrl);
     setCopied(ok);
     setCopyFailed(!ok);
-    setTimeout(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
       setCopied(false);
       setCopyFailed(false);
     }, 1800);
@@ -99,10 +93,10 @@ export function QrModal({ room, memberId, isHost, onTransferHost, onClaimHost, o
 
         <button
           onClick={copyLink}
-          className="w-full mb-4 flex items-center justify-center gap-2 rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] py-2 text-xs font-semibold text-white"
+          className="w-full mb-4 flex items-center justify-center gap-2 rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-3 py-2 text-xs font-semibold text-white"
         >
-          {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-          {copied ? "Copied Join Link" : copyFailed ? "Select URL manually" : joinUrl}
+          {copied ? <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" /> : <Copy className="h-3.5 w-3.5 shrink-0" />}
+          <span className="truncate">{copied ? "Copied Join Link" : copyFailed ? "Select URL manually" : joinUrl}</span>
         </button>
 
         <div className="border-t border-white/8 pt-3.5">
@@ -122,30 +116,67 @@ export function QrModal({ room, memberId, isHost, onTransferHost, onClaimHost, o
             )}
           </div>
           <div className="max-h-40 overflow-y-auto space-y-1">
-            {room.members.map((m) => (
-              <div
-                key={m.user_id}
-                className="flex items-center justify-between rounded-lg bg-[#070709] px-3 py-2 text-xs"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full shrink-0 ${m.online ? "bg-emerald-400" : "bg-zinc-600"}`}
-                  />
-                  {m.is_host && <Crown className="h-3.5 w-3.5 text-amber-400 shrink-0" />}
-                  <span className="truncate font-medium text-white">
-                    {m.name} {m.user_id === memberId ? "(you)" : ""}
-                  </span>
+            {room.members.map((m) => {
+              const queuedByMember = room.queue.filter((it) => it.added_by_id === m.user_id).length;
+              const confirmingKick = confirmKickId === m.user_id;
+              return (
+                <div
+                  key={m.user_id}
+                  className="flex items-center justify-between gap-2 rounded-lg bg-[#070709] px-3 py-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full shrink-0 ${m.online ? "bg-emerald-400" : "bg-zinc-600"}`}
+                    />
+                    {m.is_host && <Crown className="h-3.5 w-3.5 text-amber-400 shrink-0" />}
+                    <span className="truncate font-medium text-white">
+                      {m.name} {m.user_id === memberId ? "(you)" : ""}
+                    </span>
+                  </div>
+                  {isHost && !m.is_host && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onClearMemberTracks && queuedByMember > 0 && (
+                        <button
+                          onClick={() => onClearMemberTracks(m.user_id)}
+                          title={`Clear ${queuedByMember} queued song(s) by ${m.name}`}
+                          className="text-[10.5px] rounded-md border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-2 py-1 text-zinc-300 shrink-0"
+                        >
+                          Clear ({queuedByMember})
+                        </button>
+                      )}
+                      <button
+                        onClick={() => onTransferHost(m.user_id)}
+                        className="text-[10.5px] rounded-md border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-2 py-1 text-zinc-200 shrink-0"
+                      >
+                        Host
+                      </button>
+                      {onKickMember && (
+                        <button
+                          onClick={() => {
+                            if (confirmingKick) {
+                              if (kickTimerRef.current) clearTimeout(kickTimerRef.current);
+                              setConfirmKickId(null);
+                              onKickMember(m.user_id);
+                            } else {
+                              setConfirmKickId(m.user_id);
+                              if (kickTimerRef.current) clearTimeout(kickTimerRef.current);
+                              kickTimerRef.current = setTimeout(() => setConfirmKickId(null), 3000);
+                            }
+                          }}
+                          className={`text-[10.5px] rounded-md border px-2 py-1 shrink-0 ${
+                            confirmingKick
+                              ? "border-rose-500/60 bg-rose-500/20 text-rose-200 font-bold"
+                              : "border-white/12 bg-[#19191f] hover:bg-rose-500/15 hover:text-rose-300 text-zinc-400"
+                          }`}
+                        >
+                          {confirmingKick ? "Kick?" : "Kick"}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
-                {isHost && !m.is_host && (
-                  <button
-                    onClick={() => onTransferHost(m.user_id)}
-                    className="text-[11px] rounded-md border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-2 py-1 text-zinc-200"
-                  >
-                    Make Host
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>

@@ -3,7 +3,7 @@ logDestinations: [stdout]
 
 rtsp: yes
 rtspAddress: :8554
-rtspTransports: [tcp, udp]
+rtspTransports: [tcp]
 
 rtmp: no
 srt: no
@@ -27,4 +27,5 @@ hlsSegmentDuration: 1s
 hlsPartDuration: 200ms
 
 paths:
-  all_others:
+  "~^party-[a-z0-9]{4,6}-(hls|rtc)$":
+    maxReaders: 64

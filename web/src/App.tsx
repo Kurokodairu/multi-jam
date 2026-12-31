@@ -1,9 +1,14 @@
 import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  Check,
   CheckCircle2,
+  ChevronsUp,
+  Copy,
   Disc3,
   Headphones,
+  History,
+  ListStart,
   Loader2,
   Pause,
   Play,
@@ -21,15 +26,18 @@ import {
   VolumeX,
   WifiOff,
 } from "lucide-react";
-import type { ResolveResult, RoomMessage, RoomState, Track } from "./types";
+import type { QueueItem, ResolveResult, RoomMessage, RoomState, Track } from "./types";
 import { api, formatTime } from "./lib/api";
 import {
   ActiveTransport,
   AudioTransport,
   PartyAudioReceiver,
   clearMediaSession,
+  isSupersededError,
   updateMediaSession,
 } from "./lib/audioPlayer";
+import { copyText } from "./lib/copyText";
+import { canPreviewTrack, trackPreviewKey, useTrackPreview } from "./lib/useTrackPreview";
 import { paletteToStyle, useArtworkTheme } from "./lib/artworkTheme";
 import { PlaybackProgress } from "./components/PlaybackProgress";
 import { usePositionStore } from "./lib/position";
@@ -136,20 +144,30 @@ export function App() {
   const [searchSource, setSearchSource] = useState<"all" | "ytmusic" | "soundcloud">("all");
   const [searchResults, setSearchResults] = useState<Track[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchedQuery, setSearchedQuery] = useState("");
   const [searchError, setSearchError] = useState<string | null>(null);
   const [addingId, setAddingId] = useState<string | null>(null);
   const [confirmModal, setConfirmModal] = useState<ResolveResult | null>(null);
   const [fallbackUrlInput, setFallbackUrlInput] = useState("");
   const [settingFallback, setSettingFallback] = useState(false);
   const [showAutoDjInput, setShowAutoDjInput] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyItems, setHistoryItems] = useState<QueueItem[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [copiedSetlist, setCopiedSetlist] = useState(false);
+  const [confirmClearQueue, setConfirmClearQueue] = useState(false);
   const [skipping, setSkipping] = useState(false);
   const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
+  const volumeDraftRef = useRef<number | null>(null);
   const lastVolumeSentAtRef = useRef(0);
   const searchCacheRef = useRef<Map<string, Track[]>>(new Map());
   const searchAbortRef = useRef<AbortController | null>(null);
+  const vibeAbortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearQueueTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoRejoinAbortRef = useRef<AbortController | null>(null);
   const manualLobbyActionRef = useRef(false);
+  volumeDraftRef.current = volumeDraft;
 
   const cacheSearch = (key: string, val: Track[]) => {
     if (searchCacheRef.current.size >= 50) {
@@ -162,7 +180,9 @@ export function App() {
   // Audio receiver state
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const receiverRef = useRef<PartyAudioReceiver | null>(null);
+  const { previewKey, togglePreview, stopPreview } = useTrackPreview(audioRef);
   const [listening, setListening] = useState(false);
+  const [audioPausedExternally, setAudioPausedExternally] = useState(false);
   const [connectingAudio, setConnectingAudio] = useState(false);
   const [activeTransport, setActiveTransport] = useState<ActiveTransport>("off");
   const [preferredTransport, setPreferredTransport] = useState<AudioTransport>("auto");
@@ -191,6 +211,8 @@ export function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (clearQueueTimerRef.current) clearTimeout(clearQueueTimerRef.current);
+      vibeAbortRef.current?.abort();
     };
   }, []);
 
@@ -217,15 +239,19 @@ export function App() {
         const ctrl = new AbortController();
         autoRejoinAbortRef.current = ctrl;
         api
-          .getRoom(code)
+          .getRoom(code, ctrl.signal)
           .then((r) => {
             if (ctrl.signal.aborted || manualLobbyActionRef.current) return;
             setMemberId(saved.memberId);
             setMemberToken(saved.memberToken);
             showRoom(r);
           })
-          .catch(() => {
-            if (!ctrl.signal.aborted && !manualLobbyActionRef.current) clearRoomSession(code);
+          .catch((err) => {
+            const status = (err as { status?: number })?.status;
+            // Only clear saved host/member session when the room is actually gone (404)
+            if (!ctrl.signal.aborted && !manualLobbyActionRef.current && status === 404) {
+              clearRoomSession(code);
+            }
           });
         return () => ctrl.abort();
       }
@@ -243,10 +269,12 @@ export function App() {
     const prev = receiverRef.current;
     receiverRef.current = null;
     if (prev) {
-      void prev.disconnect();
+      prev.disconnectSync();
     }
+    stopPreview();
     clearMediaSession();
     setListening(false);
+    setAudioPausedExternally(false);
     setActiveTransport("off");
     setWsConnected(false);
   }, [tvMode]);
@@ -264,16 +292,19 @@ export function App() {
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const params = new URLSearchParams({
-        token: memberToken,
-        name: nickname.trim() || "Guest",
-        ticks: "1",
-      });
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/${room.room_code}?${params}`);
+      // Authenticate via first JSON frame so long-lived member tokens stay out of proxy/access logs
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/${room.room_code}?ticks=1`);
 
       ws.onopen = () => {
         attempt = 0;
         lastMsgAt = Date.now();
+        ws?.send(
+          JSON.stringify({
+            type: "auth",
+            token: memberToken,
+            name: nickname.trim() || "Guest",
+          })
+        );
         setWsConnected(true);
         pingTimer = setInterval(() => {
           if (Date.now() - lastMsgAt > 45000) {
@@ -289,8 +320,9 @@ export function App() {
         if (ev.data === "pong") return;
         try {
           const msg = JSON.parse(ev.data) as RoomMessage;
-          if ("type" in msg) position.set(msg.position_sec);
-          else showRoom(msg);
+          if ("type" in msg) {
+            if (msg.type === "tick") position.set(msg.position_sec);
+          } else showRoom(msg);
         } catch {
           // ignore
         }
@@ -303,12 +335,13 @@ export function App() {
 
         if (ev.code === 4404 || ev.code === 4401) {
           clearRoomSession(room.room_code);
-          await receiverRef.current?.disconnect();
+          receiverRef.current?.disconnectSync();
           clearMediaSession();
           setListening(false);
+          setAudioPausedExternally(false);
           setActiveTransport("off");
           setRoom(null);
-          setLobbyError("That party room has ended. Start a new room or rejoin.");
+          setLobbyError(ev.reason || "That party room has ended. Start a new room or rejoin.");
           return;
         }
 
@@ -375,7 +408,10 @@ export function App() {
       | "fair_queue"
       | "open_controls"
       | "transfer_host"
-      | "claim_host",
+      | "claim_host"
+      | "clear_queue"
+      | "clear_member_tracks"
+      | "kick_member",
     value?: number | string | boolean
   ): Promise<boolean> => {
     if (!room || !memberToken) return false;
@@ -388,16 +424,32 @@ export function App() {
     }
   };
 
+  const fetchHistory = async (code: string) => {
+    setLoadingHistory(true);
+    try {
+      const fresh = await api.getRoom(code);
+      setHistoryItems(fresh.history || []);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
   const fetchVibeRecs = async (code: string) => {
+    vibeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    vibeAbortRef.current = ctrl;
     setLoadingVibe(true);
     try {
-      const data = await api.getRecommendations(code);
+      const data = await api.getRecommendations(code, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       setVibeRecs(data.results || []);
       setVibeSeed(data.seed_title || null);
     } catch {
       // ignore
     } finally {
-      setLoadingVibe(false);
+      if (!ctrl.signal.aborted) setLoadingVibe(false);
     }
   };
 
@@ -432,10 +484,11 @@ export function App() {
           preferredTransportRef.current
         );
         audioRetryAttemptRef.current = 0;
+        setAudioPausedExternally(false);
         setActiveTransport(mode);
         showToast(`Audio reconnected (${mode.toUpperCase()})`);
-      } catch {
-        if (listeningRef.current) scheduleAudioReconnect("retry");
+      } catch (err) {
+        if (!isSupersededError(err) && listeningRef.current) scheduleAudioReconnect("retry");
       }
     }, delayMs);
   };
@@ -458,24 +511,42 @@ export function App() {
   const toggleListen = async (overrideTransport?: AudioTransport) => {
     if (!room || !audioRef.current) return;
     if (!receiverRef.current || !receiverRef.current.isBoundTo(audioRef.current)) {
-      await receiverRef.current?.disconnect();
-      receiverRef.current = new PartyAudioReceiver(audioRef.current, scheduleAudioReconnect);
+      receiverRef.current?.disconnectSync();
+      receiverRef.current = new PartyAudioReceiver(
+        audioRef.current,
+        scheduleAudioReconnect,
+        (paused) => setAudioPausedExternally(paused)
+      );
+    }
+
+    // Resume directly if OS / lock screen paused the local audio element
+    if (listening && audioPausedExternally && !overrideTransport) {
+      setAudioPausedExternally(false);
+      audioRef.current.play().catch(() => {
+        void toggleListen(preferredTransport);
+      });
+      return;
+    }
+
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
     }
 
     if (listening && !overrideTransport) {
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
       audioRetryAttemptRef.current = 0;
-      await receiverRef.current.disconnect();
+      receiverRef.current.disconnectSync();
+      receiverRef.current.resetTransportCache();
       clearMediaSession();
       setListening(false);
+      setAudioPausedExternally(false);
       setActiveTransport("off");
       return;
     }
 
+    stopPreview();
     setConnectingAudio(true);
+    setAudioPausedExternally(false);
     audioRetryAttemptRef.current = 0;
     try {
       const mode = await receiverRef.current.connect(
@@ -492,9 +563,11 @@ export function App() {
           : "Audio connected via Direct MP3"
       );
     } catch (err) {
+      if (isSupersededError(err)) return;
       showToast(err instanceof Error ? err.message : "Could not connect audio");
       clearMediaSession();
       setListening(false);
+      setAudioPausedExternally(false);
       setActiveTransport("off");
     } finally {
       setConnectingAudio(false);
@@ -515,7 +588,8 @@ export function App() {
       setMemberId(res.member_id);
       setMemberToken(res.member_token);
       showRoom(res.room);
-      window.history.replaceState({}, "", `/?room=${res.room.room_code}`);
+      const basePath = tvMode ? "/tv" : "/";
+      window.history.replaceState({}, "", `${basePath}?room=${res.room.room_code}`);
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : "Failed to create room");
     } finally {
@@ -540,7 +614,8 @@ export function App() {
       setMemberId(res.member_id);
       setMemberToken(res.member_token);
       showRoom(res.room);
-      window.history.replaceState({}, "", `/?room=${res.room.room_code}`);
+      const basePath = tvMode ? "/tv" : "/";
+      window.history.replaceState({}, "", `${basePath}?room=${res.room.room_code}`);
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : "Room not found");
     } finally {
@@ -563,13 +638,16 @@ export function App() {
     }
   };
 
-  // Live debounced instant search as you type (200ms debounce, progressive YT + SoundCloud merge)
+  // Live debounced instant search as you type (300ms debounce, progressive YT + SoundCloud merge)
   useEffect(() => {
     if (!room || tab !== "search") return;
     const q = searchQuery.trim();
     if (q.length < 2 || q.startsWith("http://") || q.startsWith("https://") || q.startsWith("spotify:")) {
+      searchAbortRef.current?.abort();
+      setSearching(false);
       if (!q) {
         setSearchResults([]);
+        setSearchedQuery("");
         setSearchError(null);
       }
       return;
@@ -579,6 +657,7 @@ export function App() {
     const cached = searchCacheRef.current.get(cacheKey);
     if (cached) {
       setSearchResults(cached);
+      setSearchedQuery(q);
       setSearchError(null);
       setSearching(false);
       return;
@@ -602,6 +681,7 @@ export function App() {
           const merged = [...ytTracks, ...scTracks];
           setSearchResults(merged);
           if (pending === 0) {
+            setSearchedQuery(q);
             if (failed === 2) {
               setSearchError("Search failed — please try again.");
             } else if (failed === 0 && merged.length > 0) {
@@ -649,17 +729,25 @@ export function App() {
             const list = d.results || [];
             if (list.length > 0) cacheSearch(cacheKey, list);
             setSearchResults(list);
+            setSearchedQuery(q);
           })
           .catch(() => {
-            if (!ctrl.signal.aborted) setSearchError("Search failed — please try again.");
+            if (!ctrl.signal.aborted) {
+              setSearchedQuery(q);
+              setSearchError("Search failed — please try again.");
+            }
           })
           .finally(() => {
             if (!ctrl.signal.aborted) setSearching(false);
           });
       }
-    }, 200);
+    }, 300);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      searchAbortRef.current?.abort();
+      setSearching(false);
+    };
   }, [searchQuery, searchSource, room?.room_code, tab]);
 
   const handleSearch = async (e: React.FormEvent) => {
@@ -670,12 +758,14 @@ export function App() {
     const ctrl = new AbortController();
     searchAbortRef.current = ctrl;
     setSearching(true);
+    setSearchError(null);
     try {
       const data = await api.search(q, searchSource, ctrl.signal);
       if (data.mode === "url" && data.resolve) {
         if (data.resolve.status === "matched" && data.resolve.track) {
           await handleQueueTrack(data.resolve.track);
           setSearchQuery("");
+          setSearchedQuery("");
         } else if (data.resolve.status === "needs_confirm") {
           setConfirmModal(data.resolve);
         } else {
@@ -685,6 +775,7 @@ export function App() {
         const list = data.results || [];
         if (list.length > 0) cacheSearch(`${searchSource}:${q.toLowerCase()}`, list);
         setSearchResults(list);
+        setSearchedQuery(q);
         setSearchError(null);
       }
     } catch (err) {
@@ -709,6 +800,33 @@ export function App() {
     }
   };
 
+  const moveQueueItemToTop = async (index: number) => {
+    if (!room || !canControl || !memberToken || index <= 0) return;
+    const ids = room.queue.map((q) => q.queue_item_id);
+    const [picked] = ids.splice(index, 1);
+    ids.unshift(picked);
+    try {
+      await api.reorderQueue(room.room_code, memberToken, ids);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Reorder failed");
+    }
+  };
+
+  const copySetlist = async () => {
+    if (!historyItems.length) return;
+    const text = historyItems
+      .map((it, i) => `${i + 1}. ${it.track.artist} — ${it.track.title}`)
+      .join("\n");
+    const ok = await copyText(text);
+    if (ok) {
+      setCopiedSetlist(true);
+      setTimeout(() => setCopiedSetlist(false), 1800);
+      showToast("Setlist copied!");
+    } else {
+      showToast("Could not copy setlist");
+    }
+  };
+
   // ---- TV STAGE VIEW (/tv?room=CODE) ----
   const tvRoomCode = room?.room_code || initialUrlRoom;
   if (tvMode && tvRoomCode) {
@@ -723,7 +841,8 @@ export function App() {
         <TvView
           roomCode={tvRoomCode}
           initialRoom={room}
-          onExit={() => {
+          onExit={(latestRoom) => {
+            if (latestRoom) showRoom(latestRoom);
             setTvMode(false);
             window.history.replaceState({}, "", `/?room=${tvRoomCode}`);
           }}
@@ -824,7 +943,7 @@ export function App() {
                     onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                     placeholder="CODE"
                     maxLength={6}
-                    className="flex-1 rounded-lg border border-white/12 bg-[#070709] px-3 py-2 text-center font-mono text-base sm:text-sm font-bold uppercase tracking-[0.2em] focus:border-white/40 focus:outline-none"
+                    className="flex-1 min-w-0 rounded-lg border border-white/12 bg-[#070709] px-3 py-2 text-center font-mono text-base sm:text-sm font-bold uppercase tracking-[0.2em] focus:border-white/40 focus:outline-none"
                   />
                   <button
                     type="submit"
@@ -866,8 +985,8 @@ export function App() {
 
       {/* Compact Sticky Top Bar */}
       <header className="sticky top-0 z-30 border-b border-white/8 bg-[#070709]/85 backdrop-blur-md pt-[env(safe-area-inset-top)]">
-        <div className="mx-auto flex max-w-xl items-center justify-between gap-2 px-3.5 py-2.5">
-          <div className="flex items-center gap-2 min-w-0">
+        <div className="mx-auto flex max-w-xl items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-2.5">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-hidden">
             <span
               className="h-2 w-2 rounded-full shrink-0 theme-transition"
               style={{
@@ -875,10 +994,12 @@ export function App() {
                 boxShadow: "0 0 9px var(--acc)",
               }}
             />
-            <span className="font-mono text-sm font-extrabold tracking-[0.16em]">{room.room_code}</span>
+            <span className="font-mono text-xs sm:text-sm font-extrabold tracking-[0.12em] sm:tracking-[0.16em] shrink-0">
+              {room.room_code}
+            </span>
             {isHost && (
               <span
-                className="rounded px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wider border theme-transition"
+                className="rounded px-1.5 py-0.5 text-[9px] sm:text-[9.5px] font-bold uppercase tracking-wider border theme-transition shrink-0"
                 style={{
                   backgroundColor: "var(--acc-soft)",
                   borderColor: "var(--acc-border)",
@@ -889,18 +1010,25 @@ export function App() {
               </span>
             )}
             {!wsConnected && (
-              <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
-                <WifiOff className="h-3 w-3" /> Syncing
+              <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-[9.5px] font-semibold text-rose-300 truncate min-w-0">
+                <WifiOff className="h-3 w-3 shrink-0" />
+                <span className="hidden xs:inline sm:inline">Syncing</span>
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               onClick={() => toggleListen()}
               disabled={connectingAudio}
-              title={listening ? "Disconnect speaker audio" : "Play party audio on this device"}
-              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition"
+              title={
+                listening
+                  ? audioPausedExternally
+                    ? "Resume speaker audio"
+                    : "Disconnect speaker audio"
+                  : "Play party audio on this device"
+              }
+              className="inline-flex items-center gap-1 rounded-lg border px-2 sm:px-2.5 py-1.5 text-[11px] font-semibold transition"
               style={
                 listening
                   ? {
@@ -917,12 +1045,14 @@ export function App() {
             >
               {connectingAudio ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : listening && audioPausedExternally ? (
+                <Play className="h-3.5 w-3.5" />
               ) : listening ? (
                 <Volume2 className="h-3.5 w-3.5" />
               ) : (
                 <Headphones className="h-3.5 w-3.5" />
               )}
-              {listening ? "Live" : "Audio"}
+              {listening ? (audioPausedExternally ? "Resume" : "Live") : "Audio"}
             </button>
 
             <button
@@ -931,16 +1061,16 @@ export function App() {
                 window.history.replaceState({}, "", `/tv?room=${room.room_code}`);
               }}
               title="Open TV Stage Display"
-              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#111115] hover:bg-[#19191f] px-2.5 py-1.5 text-[11px] font-semibold text-white"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#111115] hover:bg-[#19191f] px-2 sm:px-2.5 py-1.5 text-[11px] font-semibold text-white"
             >
               <Tv className="h-3.5 w-3.5" />
-              TV
+              <span className="hidden sm:inline">TV</span>
             </button>
 
             <button
               onClick={() => setShowQr(true)}
               title="Invite QR & Room Members"
-              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#111115] hover:bg-[#19191f] px-2.5 py-1.5 text-[11px] font-semibold text-white"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#111115] hover:bg-[#19191f] px-2 sm:px-2.5 py-1.5 text-[11px] font-semibold text-white"
             >
               <QrCode className="h-3.5 w-3.5" />
               <span className="inline-flex items-center gap-0.5 text-[#92929e] font-mono tabular-nums">
@@ -971,13 +1101,14 @@ export function App() {
             </div>
             <select
               value={preferredTransport}
+              disabled={connectingAudio}
               onChange={(e) => {
                 const next = e.target.value as AudioTransport;
                 setPreferredTransport(next);
                 void toggleListen(next);
               }}
               aria-label="Audio stream transport"
-              className="rounded-md border border-white/15 bg-[#070709] px-2 py-1 text-base sm:text-[11px] text-zinc-200 focus:outline-none"
+              className="rounded-md border border-white/15 bg-[#070709] px-2 py-1 text-[16px] sm:text-[11px] text-zinc-200 focus:outline-none disabled:opacity-50"
             >
               <option value="auto">Auto</option>
               {room.stream_endpoints.whep && <option value="webrtc">WebRTC</option>}
@@ -1126,12 +1257,17 @@ export function App() {
                 </button>
               </div>
 
-              {/* Compact Volume Bar (local draft prevents thumb jitter during drag) */}
+              {/* Compact Volume Bar (local draft prevents thumb jitter & snap-back during drag) */}
               <div className="flex items-center gap-2 pt-0.5 text-[11px] text-[#92929e]">
                 <button
                   type="button"
                   aria-label={room.playback.volume === 0 ? "Unmute" : "Mute"}
-                  onClick={() => safeControl("volume", room.playback.volume > 0 ? 0 : 1)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    volumeDraftRef.current = null;
+                    setVolumeDraft(null);
+                    void safeControl("volume", room.playback.volume > 0 ? 0 : 1);
+                  }}
                   className="p-2 -ml-1.5 rounded-md text-[#92929e] hover:text-white"
                   title="Toggle Mute"
                 >
@@ -1157,23 +1293,29 @@ export function App() {
                     }
                   }}
                   onPointerUp={() => {
-                    if (volumeDraft === null) return;
-                    const v = volumeDraft;
-                    setVolumeDraft(null);
-                    void safeControl("volume", v);
+                    const v = volumeDraftRef.current;
+                    if (v === null) return;
+                    void safeControl("volume", v).finally(() => setVolumeDraft(null));
                   }}
                   onPointerCancel={() => setVolumeDraft(null)}
                   onBlur={() => {
-                    if (volumeDraft === null) return;
-                    const v = volumeDraft;
-                    setVolumeDraft(null);
-                    void safeControl("volume", v);
+                    const v = volumeDraftRef.current;
+                    if (v === null) return;
+                    void safeControl("volume", v).finally(() => setVolumeDraft(null));
                   }}
                   onKeyUp={(e) => {
-                    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                    if (
+                      e.key === "ArrowLeft" ||
+                      e.key === "ArrowRight" ||
+                      e.key === "ArrowUp" ||
+                      e.key === "ArrowDown" ||
+                      e.key === "Home" ||
+                      e.key === "End" ||
+                      e.key === "PageUp" ||
+                      e.key === "PageDown"
+                    ) {
                       const v = Number((e.target as HTMLInputElement).value);
-                      setVolumeDraft(null);
-                      void safeControl("volume", v);
+                      void safeControl("volume", v).finally(() => setVolumeDraft(null));
                     }
                   }}
                   aria-label="Master volume"
@@ -1185,25 +1327,41 @@ export function App() {
               </div>
             </div>
           ) : (
-            <div className="flex items-center justify-between pt-1">
-              <span className="text-[11px] text-[#92929e]">
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-[#92929e] min-w-0 truncate">
                 Crossfade {Math.round(room.playback.crossfade_sec)}s • Host: {room.host_name}
               </span>
-              {current && (
-                <button
-                  onClick={async () => {
-                    try {
-                      await api.voteSkip(room.room_code, memberToken);
-                    } catch (err) {
-                      showToast(err instanceof Error ? err.message : "Vote skip failed");
+              {current && (() => {
+                const voted = current.skip_votes.includes(memberId);
+                return (
+                  <button
+                    onClick={async () => {
+                      try {
+                        await api.voteSkip(room.room_code, memberToken);
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : "Vote skip failed");
+                      }
+                    }}
+                    className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold theme-transition"
+                    style={
+                      voted
+                        ? {
+                            backgroundColor: "var(--acc-soft)",
+                            borderColor: "var(--acc-border)",
+                            color: "var(--acc)",
+                          }
+                        : {
+                            backgroundColor: "#19191f",
+                            borderColor: "rgba(255,255,255,0.15)",
+                            color: "#ffffff",
+                          }
                     }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] px-3 py-1.5 text-xs font-semibold text-white"
-                >
-                  <SkipForward className="h-3.5 w-3.5" />
-                  Vote Skip ({current.skip_votes.length}/{room.vote_skip_threshold})
-                </button>
-              )}
+                  >
+                    {voted ? <Check className="h-3.5 w-3.5" /> : <SkipForward className="h-3.5 w-3.5" />}
+                    {voted ? "Voted" : "Vote Skip"} ({current.skip_votes.length}/{room.vote_skip_threshold})
+                  </button>
+                );
+              })()}
             </div>
           )}
 
@@ -1279,6 +1437,134 @@ export function App() {
         {/* QUEUE TAB */}
         {tab === "queue" && (
           <div className="space-y-2.5">
+            {/* Queue utility bar: Played Setlist (F2) + Clear Queue (F5) */}
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !showHistory;
+                  setShowHistory(next);
+                  if (next) void fetchHistory(room.room_code);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition"
+                style={
+                  showHistory
+                    ? {
+                        backgroundColor: "var(--acc-soft)",
+                        borderColor: "var(--acc-border)",
+                        color: "var(--acc)",
+                      }
+                    : {
+                        backgroundColor: "#111115",
+                        borderColor: "rgba(255,255,255,0.1)",
+                        color: "#92929e",
+                      }
+                }
+              >
+                <History className="h-3.5 w-3.5" />
+                Played
+              </button>
+
+              {isHost && room.queue.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (confirmClearQueue) {
+                      if (clearQueueTimerRef.current) clearTimeout(clearQueueTimerRef.current);
+                      setConfirmClearQueue(false);
+                      void safeControl("clear_queue");
+                    } else {
+                      setConfirmClearQueue(true);
+                      if (clearQueueTimerRef.current) clearTimeout(clearQueueTimerRef.current);
+                      clearQueueTimerRef.current = setTimeout(() => setConfirmClearQueue(false), 3000);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    confirmClearQueue
+                      ? "border-rose-500/60 bg-rose-500/20 text-rose-200"
+                      : "border-white/10 bg-[#111115] text-[#92929e] hover:text-rose-300"
+                  }`}
+                >
+                  <Trash2 className="h-3 w-3" />
+                  {confirmClearQueue ? "Clear all?" : "Clear"}
+                </button>
+              )}
+            </div>
+
+            {showHistory && (
+              <div className="rounded-xl border border-white/10 bg-[#111115] overflow-hidden">
+                <div className="flex items-center justify-between gap-2 border-b border-white/8 px-3 py-2">
+                  <span className="text-[10.5px] font-bold uppercase tracking-wider text-[#92929e]">
+                    Played Setlist ({historyItems.length})
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {historyItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void copySetlist()}
+                        className="inline-flex items-center gap-1 rounded-md border border-white/12 bg-[#19191f] hover:bg-[#22222a] px-2 py-1 text-[10.5px] font-semibold text-zinc-200"
+                      >
+                        {copiedSetlist ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                        {copiedSetlist ? "Copied" : "Copy"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void fetchHistory(room.room_code)}
+                      disabled={loadingHistory}
+                      aria-label="Refresh played tracks"
+                      className="p-1 text-[#92929e] hover:text-white"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingHistory ? "animate-spin" : ""}`} />
+                    </button>
+                  </div>
+                </div>
+                {loadingHistory && historyItems.length === 0 ? (
+                  <div className="py-5 text-center text-xs text-[#92929e]">Loading played tracks...</div>
+                ) : historyItems.length === 0 ? (
+                  <div className="py-5 text-center text-xs text-[#92929e]">No tracks finished yet.</div>
+                ) : (
+                  <div className="max-h-64 overflow-y-auto divide-y divide-white/8">
+                    {historyItems.map((item) => (
+                      <div key={`h:${item.queue_item_id}`} className="flex items-center gap-2.5 px-3 py-2">
+                        {item.track.artwork_url ? (
+                          <img
+                            src={item.track.artwork_url}
+                            alt=""
+                            loading="lazy"
+                            className="h-9 w-9 rounded-md object-cover shrink-0 bg-[#19191f]"
+                          />
+                        ) : (
+                          <div className="h-9 w-9 rounded-md bg-[#19191f] shrink-0" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-semibold text-white">{item.track.title}</div>
+                          <div className="truncate text-[10.5px] text-[#92929e]">
+                            {item.track.artist} • {item.added_by}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          title="Re-queue track"
+                          aria-label={`Re-queue ${item.track.title}`}
+                          onClick={async () => {
+                            try {
+                              await handleQueueTrack(item.track);
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : "Failed to re-queue");
+                            }
+                          }}
+                          className="shrink-0 rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] p-1.5 text-white"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {room.queue.length === 0 ? (
               <div className="rounded-xl border border-dashed border-white/12 bg-[#111115]/50 p-5 text-center space-y-2.5">
                 <p className="text-xs text-[#92929e]">
@@ -1326,7 +1612,17 @@ export function App() {
                       <span className="font-mono tabular-nums text-[11px] text-[#92929e] shrink-0">
                         {formatTime(item.track.duration_sec)}
                       </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
+                        {canControl && idx > 1 && (
+                          <button
+                            onClick={() => void moveQueueItemToTop(idx)}
+                            title="Send to top"
+                            aria-label={`Send ${item.track.title} to top`}
+                            className="p-2 rounded-md text-[#92929e] hover:bg-white/8 hover:text-white"
+                          >
+                            <ChevronsUp className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {canControl && idx > 0 && (
                           <button
                             onClick={() => moveQueueItem(idx, -1)}
@@ -1360,16 +1656,22 @@ export function App() {
               </div>
             )}
 
-            {/* Compact Auto-DJ Bar */}
+            {/* Compact Auto-DJ Bar (Playlist or Endless Vibe) */}
             <div className="rounded-xl border border-white/10 bg-[#111115] px-3 py-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <div className="min-w-0 truncate text-[#92929e]">
                   {room.fallback ? (
-                    <>
-                      Auto-DJ:{" "}
-                      <strong className="text-white font-semibold">{room.fallback.name}</strong>{" "}
-                      <span className="font-mono text-[11px]">({room.fallback.total_tracks})</span>
-                    </>
+                    room.fallback.mode === "vibe" ? (
+                      <>
+                        Auto-DJ: <strong className="text-white font-semibold">Endless Vibe</strong>
+                      </>
+                    ) : (
+                      <>
+                        Auto-DJ:{" "}
+                        <strong className="text-white font-semibold">{room.fallback.name}</strong>{" "}
+                        <span className="font-mono text-[11px]">({room.fallback.total_tracks})</span>
+                      </>
+                    )
                   ) : (
                     <span>Auto-DJ: Off</span>
                   )}
@@ -1377,24 +1679,26 @@ export function App() {
 
                 {room.fallback && isHost ? (
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      onClick={async () => {
-                        try {
-                          await api.updateFallbackPlaylist(room.room_code, memberToken, !room.fallback!.shuffle);
-                        } catch (err) {
-                          showToast(err instanceof Error ? err.message : "Failed to toggle shuffle");
+                    {room.fallback.mode !== "vibe" && (
+                      <button
+                        onClick={async () => {
+                          try {
+                            await api.updateFallbackPlaylist(room.room_code, memberToken, !room.fallback!.shuffle);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : "Failed to toggle shuffle");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[10.5px] font-bold uppercase tracking-wider theme-transition"
+                        style={
+                          room.fallback.shuffle
+                            ? { backgroundColor: "var(--acc-soft)", color: "var(--acc)" }
+                            : { backgroundColor: "var(--surf-2)", color: "var(--dim)" }
                         }
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-mono text-[10.5px] font-bold uppercase tracking-wider theme-transition"
-                      style={
-                        room.fallback.shuffle
-                          ? { backgroundColor: "var(--acc-soft)", color: "var(--acc)" }
-                          : { backgroundColor: "var(--surf-2)", color: "var(--dim)" }
-                      }
-                    >
-                      <Shuffle className="h-3 w-3" />
-                      {room.fallback.shuffle ? "Shuffle" : "Order"}
-                    </button>
+                      >
+                        <Shuffle className="h-3 w-3" />
+                        {room.fallback.shuffle ? "Shuffle" : "Order"}
+                      </button>
+                    )}
                     <button
                       onClick={async () => {
                         try {
@@ -1412,13 +1716,33 @@ export function App() {
                     </button>
                   </div>
                 ) : isHost && !room.fallback ? (
-                  <button
-                    onClick={() => setShowAutoDjInput((v) => !v)}
-                    className="font-mono text-[10.5px] font-bold uppercase tracking-wider shrink-0"
-                    style={{ color: "var(--acc)" }}
-                  >
-                    {showAutoDjInput ? "Close" : "+ Set Playlist"}
-                  </button>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <button
+                      disabled={settingFallback}
+                      onClick={async () => {
+                        setSettingFallback(true);
+                        try {
+                          await api.setFallbackPlaylist(room.room_code, memberToken, { mode: "vibe" });
+                          showToast("Endless Vibe Auto-DJ enabled");
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : "Could not enable Endless Vibe");
+                        } finally {
+                          setSettingFallback(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 font-mono text-[10.5px] font-bold uppercase tracking-wider disabled:opacity-50"
+                      style={{ color: "var(--acc)" }}
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      Endless Vibe
+                    </button>
+                    <button
+                      onClick={() => setShowAutoDjInput((v) => !v)}
+                      className="font-mono text-[10.5px] font-bold uppercase tracking-wider text-zinc-300 hover:text-white"
+                    >
+                      {showAutoDjInput ? "Close" : "+ Playlist"}
+                    </button>
+                  </div>
                 ) : null}
               </div>
 
@@ -1455,7 +1779,7 @@ export function App() {
                     value={fallbackUrlInput}
                     onChange={(e) => setFallbackUrlInput(e.target.value)}
                     placeholder="Paste Spotify, YT Music, or SoundCloud playlist URL..."
-                    className="flex-1 rounded-lg border border-white/15 bg-[#070709] px-2.5 py-1.5 text-base sm:text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
+                    className="flex-1 min-w-0 rounded-lg border border-white/15 bg-[#070709] px-2.5 py-1.5 text-base sm:text-xs text-white placeholder:text-zinc-600 focus:border-white/40 focus:outline-none"
                   />
                   <button
                     type="submit"
@@ -1480,7 +1804,7 @@ export function App() {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search YT Music / SoundCloud or paste Spotify link..."
-                  className="flex-1 rounded-lg border border-white/15 bg-[#111115] px-3 py-2 text-base sm:text-xs text-white placeholder:text-[#92929e] focus:outline-none"
+                  className="flex-1 min-w-0 rounded-lg border border-white/15 bg-[#111115] px-3 py-2 text-base sm:text-xs text-white placeholder:text-[#92929e] focus:outline-none"
                   style={{ borderColor: searchQuery ? "var(--acc-border)" : undefined }}
                 />
                 <button
@@ -1548,9 +1872,34 @@ export function App() {
                     {vibeRecs.map((track) => {
                       const key = `vibe:${track.id}`;
                       const busy = addingId === key;
+                      const previewable = canPreviewTrack(track);
+                      const isPreviewing = previewable && previewKey === trackPreviewKey(track);
                       return (
                         <div key={key} className="flex items-center gap-2.5 px-3 py-2">
-                          {track.artwork_url ? (
+                          {previewable ? (
+                            <button
+                              type="button"
+                              onClick={() => togglePreview(track)}
+                              title={isPreviewing ? "Stop preview" : "Preview 15s"}
+                              aria-label={isPreviewing ? `Stop preview of ${track.title}` : `Preview ${track.title}`}
+                              className="relative h-10 w-10 rounded-md overflow-hidden shrink-0 bg-[#19191f] group"
+                            >
+                              {track.artwork_url && (
+                                <img src={track.artwork_url} alt="" loading="lazy" className="h-full w-full object-cover" />
+                              )}
+                              <span
+                                className={`absolute inset-0 flex items-center justify-center bg-black/55 transition ${
+                                  isPreviewing ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                                }`}
+                              >
+                                {isPreviewing ? (
+                                  <Pause className="h-3.5 w-3.5 text-white fill-white" />
+                                ) : (
+                                  <Play className="h-3.5 w-3.5 text-white fill-white" />
+                                )}
+                              </span>
+                            </button>
+                          ) : track.artwork_url ? (
                             <img
                               src={track.artwork_url}
                               alt=""
@@ -1577,23 +1926,47 @@ export function App() {
                               )}
                             </div>
                           </div>
-                          <button
-                            disabled={busy}
-                            onClick={async () => {
-                              setAddingId(key);
-                              try {
-                                await handleQueueTrack(track);
-                                setVibeRecs((prev) => prev.filter((t) => t.id !== track.id));
-                              } catch (err) {
-                                showToast(err instanceof Error ? err.message : "Failed to add song");
-                              } finally {
-                                setAddingId(null);
-                              }
-                            }}
-                            className="shrink-0 rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-50 p-2 text-white"
-                          >
-                            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {canControl && (
+                              <button
+                                disabled={busy}
+                                title="Play next"
+                                aria-label={`Play ${track.title} next`}
+                                onClick={async () => {
+                                  setAddingId(key);
+                                  try {
+                                    await handleQueueTrack(track, true);
+                                    setVibeRecs((prev) => prev.filter((t) => t.id !== track.id));
+                                  } catch (err) {
+                                    showToast(err instanceof Error ? err.message : "Failed to add song");
+                                  } finally {
+                                    setAddingId(null);
+                                  }
+                                }}
+                                className="rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-50 p-2 text-zinc-300 hover:text-white"
+                              >
+                                <ListStart className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            <button
+                              disabled={busy}
+                              aria-label={`Queue ${track.title}`}
+                              onClick={async () => {
+                                setAddingId(key);
+                                try {
+                                  await handleQueueTrack(track);
+                                  setVibeRecs((prev) => prev.filter((t) => t.id !== track.id));
+                                } catch (err) {
+                                  showToast(err instanceof Error ? err.message : "Failed to add song");
+                                } finally {
+                                  setAddingId(null);
+                                }
+                              }}
+                              className="rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-50 p-2 text-white"
+                            >
+                              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -1608,16 +1981,24 @@ export function App() {
               </div>
             )}
 
-            {/* Empty / Searching / Error state for Search */}
-            {searchQuery.trim() && searchResults.length === 0 && (
-              <div className="rounded-xl border border-dashed border-white/12 p-5 text-center text-xs text-[#92929e]">
-                {searching
-                  ? "Searching..."
-                  : searchError
-                  ? searchError
-                  : "No matching tracks found."}
-              </div>
-            )}
+            {/* Empty / Searching / Error state for Search (avoids premature "No matching tracks" while typing/pasting) */}
+            {searchQuery.trim() && searchResults.length === 0 && (() => {
+              const q = searchQuery.trim();
+              const isUrl = q.startsWith("http://") || q.startsWith("https://") || q.startsWith("spotify:");
+              const showEmpty = !searching && !searchError && !isUrl && q.length >= 2 && searchedQuery === q;
+              if (!searching && !searchError && !isUrl && !showEmpty) return null;
+              return (
+                <div className="rounded-xl border border-dashed border-white/12 p-5 text-center text-xs text-[#92929e]">
+                  {searching
+                    ? "Searching..."
+                    : isUrl
+                    ? "Press Go to load this link."
+                    : searchError
+                    ? searchError
+                    : "No matching tracks found."}
+                </div>
+              );
+            })()}
 
             {/* Instant Search Results */}
             {searchQuery.trim() && searchResults.length > 0 && (
@@ -1625,12 +2006,37 @@ export function App() {
                 {searchResults.map((track) => {
                   const key = `${track.source}:${track.id}`;
                   const busy = addingId === key;
+                  const previewable = canPreviewTrack(track);
+                  const isPreviewing = previewable && previewKey === trackPreviewKey(track);
                   return (
                     <div
                       key={key}
                       className={`flex items-center gap-2.5 px-3 py-2 ${track.is_preview_only ? "opacity-45" : ""}`}
                     >
-                      {track.artwork_url ? (
+                      {previewable ? (
+                        <button
+                          type="button"
+                          onClick={() => togglePreview(track)}
+                          title={isPreviewing ? "Stop preview" : "Preview 15s"}
+                          aria-label={isPreviewing ? `Stop preview of ${track.title}` : `Preview ${track.title}`}
+                          className="relative h-10 w-10 rounded-md overflow-hidden shrink-0 bg-[#19191f] group"
+                        >
+                          {track.artwork_url && (
+                            <img src={track.artwork_url} alt="" className="h-full w-full object-cover" />
+                          )}
+                          <span
+                            className={`absolute inset-0 flex items-center justify-center bg-black/55 transition ${
+                              isPreviewing ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                            }`}
+                          >
+                            {isPreviewing ? (
+                              <Pause className="h-3.5 w-3.5 text-white fill-white" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5 text-white fill-white" />
+                            )}
+                          </span>
+                        </button>
+                      ) : track.artwork_url ? (
                         <img
                           src={track.artwork_url}
                           alt=""
@@ -1660,22 +2066,45 @@ export function App() {
                           <span className="text-[10px] text-amber-400">Go+ 30s Preview Only</span>
                         )}
                       </div>
-                      <button
-                        disabled={track.is_preview_only || busy}
-                        onClick={async () => {
-                          setAddingId(key);
-                          try {
-                            await handleQueueTrack(track);
-                          } catch (err) {
-                            showToast(err instanceof Error ? err.message : "Failed to add song");
-                          } finally {
-                            setAddingId(null);
-                          }
-                        }}
-                        className="shrink-0 rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-40 p-2 text-white"
-                      >
-                        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {canControl && (
+                          <button
+                            disabled={track.is_preview_only || busy}
+                            title="Play next"
+                            aria-label={`Play ${track.title} next`}
+                            onClick={async () => {
+                              setAddingId(key);
+                              try {
+                                await handleQueueTrack(track, true);
+                              } catch (err) {
+                                showToast(err instanceof Error ? err.message : "Failed to add song");
+                              } finally {
+                                setAddingId(null);
+                              }
+                            }}
+                            className="rounded-lg border border-white/12 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-40 p-2 text-zinc-300 hover:text-white"
+                          >
+                            <ListStart className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        <button
+                          disabled={track.is_preview_only || busy}
+                          aria-label={`Queue ${track.title}`}
+                          onClick={async () => {
+                            setAddingId(key);
+                            try {
+                              await handleQueueTrack(track);
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : "Failed to add song");
+                            } finally {
+                              setAddingId(null);
+                            }
+                          }}
+                          className="rounded-lg border border-white/15 bg-[#19191f] hover:bg-[#22222a] disabled:opacity-40 p-2 text-white"
+                        >
+                          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -1696,7 +2125,10 @@ export function App() {
             <PlaylistsPanel
               roomCode={room.room_code}
               isHost={isHost}
+              canControl={canControl}
               onQueueTrack={handleQueueTrack}
+              previewKey={previewKey}
+              onTogglePreview={togglePreview}
               onSetFallback={async (source, playlistId) => {
                 const res = await api.setFallbackPlaylist(room.room_code, memberToken, {
                   source,
@@ -1713,7 +2145,13 @@ export function App() {
       </main>
 
       {confirmModal && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70">
+              <Loader2 className="h-6 w-6 animate-spin text-white/70" />
+            </div>
+          }
+        >
           <ConfirmMatchModal
             resolve={confirmModal}
             onConfirm={async (candidate) => {
@@ -1730,7 +2168,13 @@ export function App() {
       )}
 
       {showQr && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70">
+              <Loader2 className="h-6 w-6 animate-spin text-white/70" />
+            </div>
+          }
+        >
           <QrModal
             room={room}
             memberId={memberId}
@@ -1743,6 +2187,16 @@ export function App() {
             onClaimHost={async () => {
               if (await safeControl("claim_host")) {
                 showToast("You are now the host");
+              }
+            }}
+            onClearMemberTracks={async (targetId) => {
+              if (await safeControl("clear_member_tracks", targetId)) {
+                showToast("Cleared guest's queued tracks");
+              }
+            }}
+            onKickMember={async (targetId) => {
+              if (await safeControl("kick_member", targetId)) {
+                showToast("Guest removed from room");
               }
             }}
             onClose={() => setShowQr(false)}

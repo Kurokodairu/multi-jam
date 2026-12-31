@@ -37,7 +37,7 @@ check_rooms() {
     echo "Health check failed ($URL/api/health). Aborting (use --force to override)."
     exit 1
   fi
-  rooms=$(printf '%s' "$resp" | grep -oE '"rooms":[0-9]+' | cut -d: -f2 || true)
+  rooms=$(printf '%s' "$resp" | grep -oE '"rooms"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$' || true)
   if [ -z "$rooms" ]; then
     echo "Could not parse room count from health response. Aborting (use --force to override)."
     exit 1
@@ -64,10 +64,24 @@ scp -q docker-compose.yml "$VM:$DIR/docker-compose.yml.new"
 scp -q mediamtx.yml "$VM:$DIR/mediamtx.yml.new"
 
 echo "Starting..."
-ssh "$VM" bash -s "$DIR" "$VERSION" <<'REMOTE'
+ssh "$VM" bash -s "$DIR" "$VERSION" "$FORCE" <<'REMOTE'
 set -euo pipefail
 cd "$1"
 VERSION="$2"
+FORCE="$3"
+cleanup_new() { rm -f docker-compose.yml.new mediamtx.yml.new; }
+trap cleanup_new EXIT
+
+# Re-check room count right before recreate to close the image-transfer TOCTOU window
+if [ "$FORCE" != 1 ]; then
+  if resp=$(docker exec dj-site-app curl -fsS -m 3 http://127.0.0.1:8080/api/health 2>/dev/null); then
+    rooms=$(printf '%s' "$resp" | grep -oE '"rooms"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+$' || true)
+    if [ -n "$rooms" ] && [ "$rooms" != 0 ]; then
+      echo "$rooms open room(s) detected right before restart. Aborting (use --force to override)."
+      exit 1
+    fi
+  fi
+fi
 
 sidecars_changed=0
 if ! cmp -s docker-compose.yml docker-compose.yml.new 2>/dev/null || ! cmp -s mediamtx.yml mediamtx.yml.new 2>/dev/null; then
@@ -80,13 +94,26 @@ mv docker-compose.yml.new docker-compose.yml
 mv mediamtx.yml.new mediamtx.yml
 
 start() {
+  local expected_img up_out running_img status
+  expected_img=$(docker image inspect -f '{{.Id}}' dj-site-app:latest 2>/dev/null) || return 1
   if [ "$1" = 1 ]; then
-    docker compose up -d --no-build --force-recreate app mediamtx bgutil-provider 2>&1 | tail -3
+    if ! up_out=$(docker compose up -d --no-build --force-recreate app mediamtx bgutil-provider 2>&1); then
+      printf '%s\n' "$up_out"
+      return 1
+    fi
   else
-    docker compose up -d --no-build --force-recreate app 2>&1 | tail -3
+    if ! up_out=$(docker compose up -d --no-build --no-deps --force-recreate app 2>&1); then
+      printf '%s\n' "$up_out"
+      return 1
+    fi
   fi
+  printf '%s\n' "$up_out" | tail -3
   for _ in $(seq 45); do
-    [ "$(docker inspect -f '{{.State.Health.Status}}' dj-site-app 2>/dev/null)" = healthy ] && return 0
+    running_img=$(docker inspect -f '{{.Image}}' dj-site-app 2>/dev/null || true)
+    status=$(docker inspect -f '{{.State.Health.Status}}' dj-site-app 2>/dev/null || true)
+    if [ "$running_img" = "$expected_img" ] && [ "$status" = healthy ]; then
+      return 0
+    fi
     sleep 1
   done
   return 1

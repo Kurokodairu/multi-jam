@@ -75,8 +75,8 @@ export const api = {
     });
   },
 
-  getRoom(code: string) {
-    return jsonFetch<RoomState>(`/api/rooms/${encodeURIComponent(code)}`);
+  getRoom(code: string, signal?: AbortSignal) {
+    return jsonFetch<RoomState>(`/api/rooms/${encodeURIComponent(code)}`, { signal });
   },
 
   search(q: string, source: "all" | "ytmusic" | "soundcloud" = "all", signal?: AbortSignal) {
@@ -87,9 +87,10 @@ export const api = {
     );
   },
 
-  getRecommendations(code: string) {
+  getRecommendations(code: string, signal?: AbortSignal) {
     return jsonFetch<{ seed_title?: string | null; results: Track[] }>(
-      `/api/rooms/${encodeURIComponent(code)}/recommendations`
+      `/api/rooms/${encodeURIComponent(code)}/recommendations`,
+      { signal }
     );
   },
 
@@ -144,7 +145,10 @@ export const api = {
       | "fair_queue"
       | "open_controls"
       | "transfer_host"
-      | "claim_host",
+      | "claim_host"
+      | "clear_queue"
+      | "clear_member_tracks"
+      | "kick_member",
     value?: number | string | boolean
   ) {
     return jsonFetch<{ ok: boolean }>(
@@ -168,9 +172,15 @@ export const api = {
   setFallbackPlaylist(
     code: string,
     memberToken: string,
-    payload: { url?: string; source?: "spotify" | "ytmusic" | "soundcloud"; playlist_id?: string; shuffle?: boolean }
+    payload: {
+      url?: string;
+      source?: "spotify" | "ytmusic" | "soundcloud";
+      playlist_id?: string;
+      shuffle?: boolean;
+      mode?: "playlist" | "vibe";
+    }
   ) {
-    return jsonFetch<{ ok: boolean; name: string; track_count: number }>(
+    return jsonFetch<{ ok: boolean; name: string; track_count: number; mode?: "playlist" | "vibe" }>(
       `/api/rooms/${encodeURIComponent(code)}/fallback`,
       { method: "POST", body: JSON.stringify(payload) },
       memberToken

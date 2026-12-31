@@ -34,6 +34,7 @@ export interface FallbackPlaylistState {
   source: TrackSource;
   total_tracks: number;
   shuffle: boolean;
+  mode?: "playlist" | "vibe";
   next_track?: Track | null;
 }
 
@@ -107,7 +108,13 @@ export interface PositionTick {
   position_sec: number;
 }
 
-export type RoomMessage = RoomState | PositionTick;
+/** Low-priority sub-bass level tick sent only to TV stage viewers. */
+export interface VisualTick {
+  type: "v";
+  b: number;
+}
+
+export type RoomMessage = RoomState | PositionTick | VisualTick;
 
 export interface RoomSessionResponse {
   room: RoomState;

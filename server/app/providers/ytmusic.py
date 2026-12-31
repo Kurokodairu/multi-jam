@@ -4,13 +4,15 @@ import asyncio
 import logging
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from pydantic import ValidationError
 from ytmusicapi import YTMusic
 
 from app.config import settings
-from app.models import PlaylistDetail, PlaylistSummary, Track, TrackSource
+from app.models import PlaylistDetail, PlaylistSummary, Track, TrackSource, clean_duration, clean_text, clean_url
 
 logger = logging.getLogger(__name__)
 
@@ -76,27 +78,43 @@ def _item_to_track(item: dict[str, Any], official_song: bool = False) -> Track |
     result_type = (item.get("resultType") or "").lower()
     is_official = official_song or result_type == "song" or bool(album_name)
     thumbs = item.get("thumbnails") or item.get("thumbnail")
-    return Track(
-        id=video_id,
-        source=TrackSource.YTMUSIC,
-        playback_source="ytmusic",
-        playback_id=video_id,
-        playback_url=f"https://music.youtube.com/watch?v={video_id}",
-        title=item.get("title") or "Unknown Track",
-        artist=_extract_artists(item),
-        album=album_name,
-        duration_sec=int(duration or 0),
-        artwork_url=_best_thumb(thumbs),
-        source_url=f"https://music.youtube.com/watch?v={video_id}",
-        exact_match=True,
-        is_official_audio=is_official,
-    )
+    try:
+        return Track(
+            id=video_id,
+            source=TrackSource.YTMUSIC,
+            playback_source="ytmusic",
+            playback_id=video_id,
+            playback_url=f"https://music.youtube.com/watch?v={video_id}",
+            title=clean_text(item.get("title"), "Unknown Track"),
+            artist=clean_text(_extract_artists(item), "Unknown Artist"),
+            album=clean_text(album_name) or None,
+            duration_sec=clean_duration(duration),
+            artwork_url=clean_url(_best_thumb(thumbs)),
+            source_url=f"https://music.youtube.com/watch?v={video_id}",
+            exact_match=True,
+            is_official_audio=is_official,
+        )
+    except ValidationError:
+        return None
 
 
 class YouTubeMusicProvider:
     def __init__(self) -> None:
         self._local = threading.local()
         self._init_lock = threading.Lock()
+        self._sessions: list[Any] = []
+        self._executor: ThreadPoolExecutor | None = None
+
+    def _pool(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            with self._init_lock:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="ytm")
+        return self._executor
+
+    async def _run_in_pool(self, fn, *args):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._pool(), fn, *args)
 
     def _client(self, reset: bool = False) -> YTMusic:
         client = getattr(self._local, "ytm", None)
@@ -104,8 +122,30 @@ class YouTubeMusicProvider:
             # YTMusic wraps a non-thread-safe requests.Session and touches locale in __init__
             with self._init_lock:
                 client = YTMusic()
+                sess = getattr(client, "_session", None)
+                if sess is not None and hasattr(sess, "request"):
+                    orig_request = sess.request
+
+                    def _request_with_timeout(method, url, **kwargs):
+                        kwargs.setdefault("timeout", 12.0)
+                        return orig_request(method, url, **kwargs)
+
+                    sess.request = _request_with_timeout
+                    self._sessions.append(sess)
             self._local.ytm = client
         return client
+
+    def close(self) -> None:
+        with self._init_lock:
+            sessions, self._sessions = self._sessions, []
+            executor, self._executor = self._executor, None
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _call_with_retry(self, fn):
         """Execute a YTMusic call, recreating the thread-local session once on transient errors."""
@@ -118,7 +158,7 @@ class YouTubeMusicProvider:
     async def warm_up(self) -> None:
         """Initialize YTMusic HTTP session at startup."""
         try:
-            await asyncio.to_thread(self._client)
+            await self._run_in_pool(self._client)
         except Exception as exc:
             logger.warning("YTMusic warm-up failed (will retry on first request): %s", exc)
 
@@ -174,7 +214,7 @@ class YouTubeMusicProvider:
             return tracks[:limit]
 
         try:
-            return await asyncio.to_thread(self._call_with_retry, _run)
+            return await self._run_in_pool(self._call_with_retry, _run)
         except Exception as exc:
             logger.warning("YTMusic search failed for %r: %s", query, exc)
             return []
@@ -196,23 +236,26 @@ class YouTubeMusicProvider:
             author = vd.get("author") or "Unknown Artist"
             is_official = author.endswith(" - Topic") or vd.get("musicVideoType") == "MUSIC_VIDEO_TYPE_ATV"
             clean_author = author.removesuffix(" - Topic").strip()
-            return Track(
-                id=vd["videoId"],
-                source=TrackSource.YTMUSIC,
-                playback_source="ytmusic",
-                playback_id=vd["videoId"],
-                playback_url=f"https://music.youtube.com/watch?v={vd['videoId']}",
-                title=vd.get("title") or "Unknown Track",
-                artist=clean_author,
-                duration_sec=int(vd.get("lengthSeconds") or 0),
-                artwork_url=_best_thumb(thumbs),
-                source_url=f"https://music.youtube.com/watch?v={vd['videoId']}",
-                exact_match=True,
-                is_official_audio=is_official,
-            )
+            try:
+                return Track(
+                    id=vd["videoId"],
+                    source=TrackSource.YTMUSIC,
+                    playback_source="ytmusic",
+                    playback_id=vd["videoId"],
+                    playback_url=f"https://music.youtube.com/watch?v={vd['videoId']}",
+                    title=clean_text(vd.get("title"), "Unknown Track"),
+                    artist=clean_text(clean_author, "Unknown Artist"),
+                    duration_sec=clean_duration(vd.get("lengthSeconds")),
+                    artwork_url=clean_url(_best_thumb(thumbs)),
+                    source_url=f"https://music.youtube.com/watch?v={vd['videoId']}",
+                    exact_match=True,
+                    is_official_audio=is_official,
+                )
+            except ValidationError:
+                return None
 
         try:
-            return await asyncio.to_thread(self._call_with_retry, _run)
+            return await self._run_in_pool(self._call_with_retry, _run)
         except Exception as exc:
             logger.warning("YTMusic get_track failed for %s: %s", vid, exc)
             return None
@@ -238,7 +281,7 @@ class YouTubeMusicProvider:
             return tracks
 
         try:
-            return await asyncio.to_thread(self._call_with_retry, _run)
+            return await self._run_in_pool(self._call_with_retry, _run)
         except Exception as exc:
             logger.warning("YTMusic recommendations failed for %s: %s", vid, exc)
             return []
@@ -263,16 +306,16 @@ class YouTubeMusicProvider:
             summary = PlaylistSummary(
                 id=pid,
                 source=TrackSource.YTMUSIC,
-                name=data.get("title") or "YouTube Music Playlist",
+                name=clean_text(data.get("title"), "YouTube Music Playlist", 200),
                 owner=owner,
                 track_count=len(tracks),
-                artwork_url=_best_thumb(data.get("thumbnails")),
+                artwork_url=clean_url(_best_thumb(data.get("thumbnails"))),
                 url=f"https://music.youtube.com/playlist?list={pid}",
             )
             return PlaylistDetail(playlist=summary, tracks=tracks)
 
         try:
-            return await asyncio.to_thread(self._call_with_retry, _run)
+            return await self._run_in_pool(self._call_with_retry, _run)
         except Exception as exc:
             logger.warning("YTMusic get_playlist failed for %s: %s", pid, exc)
             return None

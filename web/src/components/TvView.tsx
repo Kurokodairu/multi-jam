@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { Disc3, Headphones, Loader2, Maximize2, Mic2, Minimize2, Volume2, WifiOff } from "lucide-react";
+import { Activity, Disc3, Headphones, Loader2, Maximize2, Mic2, Minimize2, SkipForward, Volume2, WifiOff } from "lucide-react";
 import type { LyricsResponse, RoomMessage, RoomState, Track } from "../types";
 import { api, formatTime } from "../lib/api";
-import { ActiveTransport, PartyAudioReceiver, ScreenWakeLock } from "../lib/audioPlayer";
+import { ActiveTransport, PartyAudioReceiver, ScreenWakeLock, isSupersededError } from "../lib/audioPlayer";
 import { paletteToStyle, useArtworkTheme } from "../lib/artworkTheme";
 import { PositionStore, usePosition, usePositionStore } from "../lib/position";
 import { TvLyrics } from "./TvLyrics";
@@ -11,7 +11,7 @@ import { TvLyrics } from "./TvLyrics";
 interface Props {
   roomCode: string;
   initialRoom?: RoomState | null;
-  onExit: () => void;
+  onExit: (latestRoom?: RoomState | null) => void;
 }
 
 function sourceDotColor(source: Track["source"]): string {
@@ -69,17 +69,61 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [upNextOverflows, setUpNextOverflows] = useState(false);
   const [showLyrics, setShowLyrics] = useState(true);
+  const [reactiveVisuals, setReactiveVisuals] = useState(true);
   const [lyricsState, setLyricsState] = useState<{ trackKey: string; data: LyricsResponse } | null>(null);
   const lyricsCacheRef = useRef<Map<string, LyricsResponse>>(new Map());
   const listeningRef = useRef(false);
+  const connectingRef = useRef(false);
   const roomRef = useRef<RoomState | null>(null);
+  const transportRef = useRef<ActiveTransport>("off");
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const audioErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioRetryAttemptRef = useRef(0);
   const upNextScrollRef = useRef<HTMLDivElement | null>(null);
   const wsUpdatedRef = useRef(false);
   const wakeLockRef = useRef<ScreenWakeLock | null>(null);
+  const glowLayerRef = useRef<HTMLDivElement | null>(null);
+  const artworkBoxRef = useRef<HTMLDivElement | null>(null);
+  const bassRingRef = useRef<Array<{ t: number; b: number }>>([]);
+  const onExitRef = useRef(onExit);
+  const toggleTvAudioRef = useRef<() => Promise<void>>(async () => {});
   listeningRef.current = listening;
+  connectingRef.current = connecting;
   roomRef.current = room;
+  transportRef.current = transport;
+  onExitRef.current = onExit;
+
+  const getLatencyMs = (): number => {
+    const curTransport = transportRef.current;
+    if (curTransport === "webrtc") {
+      return receiverRef.current?.getWebRtcLatencyMs() ?? 200;
+    }
+    if (curTransport === "hls") {
+      const hlsLat = receiverRef.current?.getHlsLatencyMs();
+      if (hlsLat !== null && hlsLat !== undefined) {
+        return Math.max(400, Math.min(8000, hlsLat + 300));
+      }
+      const el = audioRef.current;
+      if (el && el.buffered.length > 0 && Number.isFinite(el.currentTime)) {
+        const bufferedAhead = el.buffered.end(el.buffered.length - 1) - el.currentTime;
+        if (bufferedAhead > 0 && bufferedAhead < 10) {
+          return Math.round(bufferedAhead * 1000 + 800);
+        }
+      }
+      return 1800;
+    }
+    if (curTransport === "mp3") {
+      const el = audioRef.current;
+      if (el && el.buffered.length > 0 && Number.isFinite(el.currentTime)) {
+        const bufferedAhead = el.buffered.end(el.buffered.length - 1) - el.currentTime;
+        if (bufferedAhead > 0 && bufferedAhead < 10) {
+          return Math.round(Math.max(0.4, bufferedAhead) * 1000 + 500);
+        }
+      }
+      return 2400;
+    }
+    return roomRef.current?.stream_endpoints.whep ? 220 : 2400;
+  };
 
   const current = room?.playback.current_item || null;
   const palette = useArtworkTheme(current?.track.artwork_url);
@@ -100,8 +144,65 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
     return () => {
       wl.release();
       wakeLockRef.current = null;
+      if (audioErrorTimerRef.current) clearTimeout(audioErrorTimerRef.current);
     };
   }, []);
+
+  // Sub-bass reactive OLED glow & subtle cover pulse (direct DOM mutation — zero React re-renders)
+  const isPlaying = room?.playback.state === "playing";
+  useEffect(() => {
+    if (!reactiveVisuals || !isPlaying) {
+      if (glowLayerRef.current) glowLayerRef.current.style.opacity = "0.68";
+      if (artworkBoxRef.current) {
+        artworkBoxRef.current.style.transform = "scale(1)";
+        artworkBoxRef.current.style.boxShadow =
+          "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)";
+      }
+      return;
+    }
+
+    let rafId = 0;
+    let smoothed = 0;
+    let lastTs = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      const targetTime = now - getLatencyMs();
+      const ring = bassRingRef.current;
+      let sample = 0;
+      if (ring.length > 0) {
+        // Find most recent telemetry sample at or before the delayed playback time
+        for (let i = ring.length - 1; i >= 0; i--) {
+          if (ring[i].t <= targetTime) {
+            sample = ring[i].b;
+            break;
+          }
+        }
+        // Trim samples older than 12s
+        const cutoff = now - 12000;
+        while (ring.length > 0 && ring[0].t < cutoff) ring.shift();
+      }
+      const rate = sample > smoothed ? 18 : 6;
+      smoothed += (sample - smoothed) * Math.min(1, dt * rate);
+
+      if (glowLayerRef.current) {
+        glowLayerRef.current.style.opacity = (0.58 + smoothed * 0.3).toFixed(3);
+      }
+      if (artworkBoxRef.current) {
+        const s = 1 + smoothed * 0.028;
+        const spread = Math.round(44 + smoothed * 38);
+        artworkBoxRef.current.style.transform = `scale(${s.toFixed(4)})`;
+        artworkBoxRef.current.style.boxShadow = `0 28px 60px rgba(0, 0, 0, 0.72), 0 0 ${spread}px var(--glow-1)`;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [reactiveVisuals, isPlaying, currentTrackKey]);
 
   // Track fullscreen state
   useEffect(() => {
@@ -284,14 +385,17 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
 
   useEffect(() => {
     wsUpdatedRef.current = false;
+    const roomCtrl = new AbortController();
     api
-      .getRoom(roomCode)
+      .getRoom(roomCode, roomCtrl.signal)
       .then((r) => {
         // Don't overwrite fresher state received over WebSocket
-        if (!wsUpdatedRef.current) showRoom(r);
+        if (!roomCtrl.signal.aborted && !wsUpdatedRef.current) showRoom(r);
       })
       .catch((err) => {
-        if (!wsUpdatedRef.current) setError(err instanceof Error ? err.message : "Room not found");
+        if (!roomCtrl.signal.aborted && !wsUpdatedRef.current) {
+          setError(err instanceof Error ? err.message : "Room not found");
+        }
       });
 
     let closed = false;
@@ -323,8 +427,16 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         try {
           const msg = JSON.parse(ev.data) as RoomMessage;
           wsUpdatedRef.current = true;
-          if ("type" in msg) position.set(msg.position_sec);
-          else showRoom(msg);
+          if ("type" in msg) {
+            if (msg.type === "tick") position.set(msg.position_sec);
+            else if (msg.type === "v") {
+              const ring = bassRingRef.current;
+              ring.push({ t: performance.now(), b: msg.b });
+              if (ring.length > 200) ring.shift();
+            }
+          } else {
+            showRoom(msg);
+          }
           setError(null);
         } catch {
           // ignore
@@ -335,6 +447,15 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         if (pingTimer) clearInterval(pingTimer);
         if (closed) return;
         if (ev.code === 4404) {
+          closed = true;
+          if (retryTimerRef.current) {
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+          }
+          receiverRef.current?.disconnectSync();
+          wakeLockRef.current?.release();
+          setListening(false);
+          setTransport("off");
           setError("This party room has ended.");
           return;
         }
@@ -364,13 +485,14 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
     connect();
     return () => {
       closed = true;
+      roomCtrl.abort();
       window.removeEventListener("online", onOnline);
       document.removeEventListener("visibilitychange", onVis);
       if (retryTimer) clearTimeout(retryTimer);
       if (pingTimer) clearInterval(pingTimer);
       ws?.close();
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      receiverRef.current?.disconnect();
+      receiverRef.current?.disconnectSync();
     };
   }, [roomCode]);
 
@@ -387,45 +509,56 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         audioRetryAttemptRef.current = 0;
         setTransport(mode);
         setAudioError(null);
-      } catch {
-        if (listeningRef.current) scheduleTvReconnect();
+      } catch (err) {
+        if (!isSupersededError(err) && listeningRef.current) scheduleTvReconnect();
       }
     }, delayMs);
   };
 
   const toggleTvAudio = async () => {
-    if (!room || !audioRef.current) return;
+    if (!roomRef.current || !audioRef.current) return;
     if (!receiverRef.current || !receiverRef.current.isBoundTo(audioRef.current)) {
-      await receiverRef.current?.disconnect();
+      receiverRef.current?.disconnectSync();
       receiverRef.current = new PartyAudioReceiver(audioRef.current, scheduleTvReconnect);
     }
-    if (listening) {
+    if (listeningRef.current) {
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
       audioRetryAttemptRef.current = 0;
-      await receiverRef.current.disconnect();
+      receiverRef.current.disconnectSync();
+      receiverRef.current.resetTransportCache();
       setListening(false);
       setTransport("off");
       setAudioError(null);
       return;
     }
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     setConnecting(true);
     setAudioError(null);
     audioRetryAttemptRef.current = 0;
     try {
-      const mode = await receiverRef.current.connect(room.stream_endpoints, "auto");
+      const mode = await receiverRef.current.connect(roomRef.current.stream_endpoints, "auto");
       setTransport(mode);
       setListening(true);
     } catch (err) {
+      if (isSupersededError(err)) return;
       setListening(false);
       setAudioError(err instanceof Error ? err.message : "Could not connect TV audio");
-      setTimeout(() => setAudioError(null), 4500);
+      if (audioErrorTimerRef.current) clearTimeout(audioErrorTimerRef.current);
+      audioErrorTimerRef.current = setTimeout(() => {
+        audioErrorTimerRef.current = null;
+        setAudioError(null);
+      }, 4500);
     } finally {
       setConnecting(false);
     }
   };
+  toggleTvAudioRef.current = toggleTvAudio;
 
   const toggleFullscreen = () => {
     if (document.fullscreenElement) {
@@ -435,25 +568,26 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
     }
   };
 
-  // TV keyboard / remote shortcuts: Esc exit, L lyrics, M audio, F fullscreen
+  // TV keyboard / remote shortcuts: Esc exit, L lyrics, V reactive visuals, M audio, F fullscreen
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.key === "Escape" && !document.fullscreenElement) onExit();
+      if (e.key === "Escape" && !document.fullscreenElement) onExitRef.current(roomRef.current);
       else if (e.key === "l" || e.key === "L") setShowLyrics((v) => !v);
-      else if (e.key === "m" || e.key === "M") void toggleTvAudio();
+      else if (e.key === "v" || e.key === "V") setReactiveVisuals((v) => !v);
+      else if ((e.key === "m" || e.key === "M") && !connectingRef.current) void toggleTvAudioRef.current();
       else if (e.key === "f" || e.key === "F") toggleFullscreen();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, []);
 
   if (error) {
     return (
       <div className="min-h-screen bg-[#060608] flex flex-col items-center justify-center gap-4 p-8 text-center">
         <p className="text-xl text-rose-400 font-semibold">{error}</p>
         <button
-          onClick={onExit}
+          onClick={() => onExit(roomRef.current)}
           className="rounded-xl border border-white/15 bg-[#111115] hover:bg-[#19191f] px-5 py-2.5 text-sm font-semibold text-white"
         >
           Back to Party App
@@ -477,15 +611,17 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
   return (
     <div
       style={paletteToStyle(palette)}
-      className="relative min-h-screen w-full overflow-hidden bg-[#060608] text-[#f5f5f7] flex flex-col justify-between p-6 sm:p-10 lg:p-14"
+      className="relative min-h-screen w-full overflow-hidden bg-[#060608] text-[#f5f5f7] flex flex-col justify-between p-4 sm:p-8 lg:p-10 [@media(max-height:800px)]:p-6!"
     >
       <audio ref={audioRef} playsInline className="hidden" />
 
-      {/* Layered ambient artwork glow */}
+      {/* Layered ambient artwork glow (driven directly by sub-bass envelope when Reactive is on) */}
       {current?.track.artwork_url && (
         <div
-          className="pointer-events-none absolute -inset-24 bg-cover bg-center opacity-70 scale-110 transition-all duration-1000"
+          ref={glowLayerRef}
+          className="pointer-events-none absolute -inset-24 bg-cover bg-center scale-110 transition-opacity duration-300"
           style={{
+            opacity: 0.68,
             backgroundImage: `url(${current.track.artwork_url})`,
             filter: "blur(76px) saturate(1.55) brightness(0.40)",
           }}
@@ -524,17 +660,52 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
           ) : (
             <span className="text-white/60">Paused</span>
           )}
+          {current && current.skip_votes.length > 0 && (
+            <span
+              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-wider"
+              style={{
+                backgroundColor: "var(--acc-soft)",
+                borderColor: "var(--acc-border)",
+                color: "var(--acc)",
+              }}
+            >
+              <SkipForward className="h-3 w-3" />
+              SKIP {current.skip_votes.length}/{room.vote_skip_threshold}
+            </span>
+          )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           {audioError && (
             <span className="rounded-md bg-rose-500/20 border border-rose-500/35 px-2.5 py-1 text-xs font-medium text-rose-200">
               {audioError}
             </span>
           )}
-          <span className="font-mono tabular-nums text-xs tracking-wider text-white/60 uppercase">
+          <span className="hidden md:inline font-mono tabular-nums text-xs tracking-wider text-white/60 uppercase">
             {onlineCount} in room
           </span>
+          <button
+            onClick={() => setReactiveVisuals((v) => !v)}
+            title="Toggle Sub-Bass Reactive Glow (V)"
+            aria-label="Toggle reactive visuals"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold backdrop-blur-md transition opacity-75 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-white"
+            style={
+              reactiveVisuals
+                ? {
+                    backgroundColor: "var(--acc-soft)",
+                    borderColor: "var(--acc-border)",
+                    color: "var(--acc)",
+                  }
+                : {
+                    backgroundColor: "rgba(255,255,255,0.06)",
+                    borderColor: "rgba(255,255,255,0.12)",
+                    color: "#f5f5f7",
+                  }
+            }
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{reactiveVisuals ? "Reactive" : "Ambient"}</span>
+          </button>
           <button
             onClick={() => setShowLyrics((v) => !v)}
             title="Toggle Live Lyrics (L)"
@@ -593,7 +764,7 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
             {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
           </button>
           <button
-            onClick={onExit}
+            onClick={() => onExit(roomRef.current)}
             title="Exit TV Stage (Esc)"
             aria-label="Exit TV stage"
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/6 hover:bg-white/14 px-2.5 py-1.5 text-xs font-semibold text-white/80 backdrop-blur-md transition opacity-70 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-white"
@@ -604,23 +775,31 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
         </div>
       </div>
 
-      {/* Centered Now Playing Hero (splits cleanly with Live Lyrics when available) */}
+      {/* Centered Now Playing Hero (reads lyricsCacheRef synchronously to eliminate 1-frame layout flash) */}
       {(() => {
+        const cacheKey = current
+          ? `${current.track.playback_id || current.track.id}:${current.track.title}`
+          : "";
         const lyrics =
-          lyricsState && lyricsState.trackKey === currentTrackKey ? lyricsState.data : null;
+          lyricsState && lyricsState.trackKey === currentTrackKey
+            ? lyricsState.data
+            : cacheKey
+            ? lyricsCacheRef.current.get(cacheKey) || null
+            : null;
         const hasLyrics = Boolean(
           showLyrics && lyrics?.found && !lyrics.instrumental && lyrics.lines.length > 0
         );
         return (
-          <div className="relative z-10 my-auto py-6 w-full max-w-7xl mx-auto flex flex-col gap-7">
+          <div className="relative z-10 my-auto py-3 w-full max-w-7xl mx-auto flex flex-col gap-4">
             {current ? (
               hasLyrics && lyrics ? (
-                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.2fr)] items-center gap-8 lg:gap-12 xl:gap-14">
-                  <div className="flex flex-col gap-6 min-w-0">
-                    <div className="flex flex-col sm:flex-row lg:flex-col items-center sm:items-center lg:items-start gap-5 lg:gap-6">
+                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.2fr)] items-center gap-6 lg:gap-10 xl:gap-12">
+                  <div className="flex flex-col gap-4 min-w-0">
+                    <div className="flex flex-col sm:flex-row lg:flex-col items-center sm:items-center lg:items-start gap-4 lg:gap-5">
                       {current.track.artwork_url ? (
                         <div
-                          className="h-44 w-44 sm:h-52 sm:w-52 lg:h-64 lg:w-64 xl:h-72 xl:w-72 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
+                          ref={artworkBoxRef}
+                          className="h-40 w-40 sm:h-48 sm:w-48 lg:h-52 lg:w-52 xl:h-64 xl:w-64 max-h-[30vh] max-w-[30vh] [@media(max-height:800px)]:max-h-[23vh] [@media(max-height:800px)]:max-w-[23vh] rounded-2xl overflow-hidden shrink-0 border border-white/15 will-change-transform"
                           style={{
                             boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
                           }}
@@ -632,19 +811,22 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                           />
                         </div>
                       ) : (
-                        <div className="h-44 w-44 sm:h-52 sm:w-52 lg:h-64 lg:w-64 xl:h-72 xl:w-72 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
-                          <Disc3 className="h-18 w-18 text-white/25" />
+                        <div
+                          ref={artworkBoxRef}
+                          className="h-40 w-40 sm:h-48 sm:w-48 lg:h-52 lg:w-52 xl:h-64 xl:w-64 max-h-[30vh] max-w-[30vh] [@media(max-height:800px)]:max-h-[23vh] [@media(max-height:800px)]:max-w-[23vh] rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0"
+                        >
+                          <Disc3 className="h-16 w-16 text-white/25" />
                         </div>
                       )}
 
                       <div className="min-w-0 w-full text-center sm:text-left">
-                        <h1 className="text-2xl sm:text-4xl lg:text-4xl xl:text-5xl font-extrabold tracking-tight leading-[1.08] line-clamp-2">
+                        <h1 className="text-2xl sm:text-3xl lg:text-4xl xl:text-[2.75rem] font-extrabold tracking-tight leading-[1.08] line-clamp-2">
                           {current.track.title}
                         </h1>
-                        <p className="text-base sm:text-xl lg:text-2xl text-white/75 mt-2 truncate">
+                        <p className="text-base sm:text-lg lg:text-xl text-white/75 mt-1.5 truncate">
                           {current.track.artist}
                         </p>
-                        <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-2.5 text-sm text-white/60">
+                        <div className="mt-2 flex flex-wrap items-center justify-center sm:justify-start gap-2 text-sm text-white/60">
                           <span className="inline-flex items-center gap-1.5">
                             <span
                               className="h-2 w-2 rounded-full"
@@ -684,32 +866,16 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                     durationSec={room.playback.duration_sec || current.track.duration_sec || 0}
                     isPlaying={room.playback.state === "playing"}
                     transport={transport}
-                    getLatencyMs={() => {
-                      if (transport === "webrtc") {
-                        return receiverRef.current?.getWebRtcLatencyMs() ?? 200;
-                      }
-                      if (transport === "hls" || transport === "mp3") {
-                        const el = audioRef.current;
-                        if (el && el.buffered.length > 0 && Number.isFinite(el.currentTime)) {
-                          const bufferedAhead =
-                            el.buffered.end(el.buffered.length - 1) - el.currentTime;
-                          if (bufferedAhead > 0.1 && bufferedAhead < 10) {
-                            // Measured browser buffer + ~500ms server/encoder pipeline
-                            return Math.round(bufferedAhead * 1000 + 500);
-                          }
-                        }
-                        return transport === "hls" ? 1800 : 3500;
-                      }
-                      return room.stream_endpoints.whep ? 220 : 3500;
-                    }}
+                    getLatencyMs={getLatencyMs}
                   />
                 </div>
               ) : (
                 <>
-                  <div className="flex flex-col sm:flex-row items-center sm:items-center gap-7 sm:gap-10">
+                  <div className="flex flex-col sm:flex-row items-center sm:items-center gap-6 sm:gap-9">
                     {current.track.artwork_url ? (
                       <div
-                        className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 xl:h-80 xl:w-80 rounded-2xl overflow-hidden shrink-0 border border-white/15 theme-transition"
+                        ref={artworkBoxRef}
+                        className="h-44 w-44 sm:h-56 sm:w-56 lg:h-64 lg:w-64 xl:h-72 xl:w-72 max-h-[38vh] max-w-[38vh] rounded-2xl overflow-hidden shrink-0 border border-white/15 will-change-transform"
                         style={{
                           boxShadow: "0 28px 60px rgba(0, 0, 0, 0.72), 0 0 48px var(--glow-2)",
                         }}
@@ -721,7 +887,10 @@ export function TvView({ roomCode, initialRoom, onExit }: Props) {
                         />
                       </div>
                     ) : (
-                      <div className="h-52 w-52 sm:h-64 sm:w-64 lg:h-72 lg:w-72 xl:h-80 xl:w-80 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                      <div
+                        ref={artworkBoxRef}
+                        className="h-44 w-44 sm:h-56 sm:w-56 lg:h-64 lg:w-64 xl:h-72 xl:w-72 max-h-[38vh] max-w-[38vh] rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0"
+                      >
                         <Disc3 className="h-20 w-20 text-white/25" />
                       </div>
                     )}

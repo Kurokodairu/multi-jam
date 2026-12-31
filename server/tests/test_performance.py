@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -141,6 +142,10 @@ async def test_only_complete_downloads_are_cached(tmp_path: Path, exit_code: int
     assert target.exists() is cached
     assert sum(map(len, deck._raw_chunks)) == 50000  # playback itself is unaffected
     assert list(tmp_path.glob("*.part*")) == []
+    measuring = list(deck._measure_tasks)
+    assert bool(measuring) is cached
+    await deck.close()
+    assert all(t.done() for t in measuring)  # a leftover measurement would hang shutdown
 
 
 @pytest.fixture
@@ -216,3 +221,45 @@ def test_assets_are_compressed_and_cached(tmp_path: Path):
     r304 = c.get("/assets/a.js", headers={"Accept-Encoding": "gzip", "If-None-Match": r.headers["etag"]})
     assert r304.status_code == 304
     assert c.get("/assets/missing.js").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_patient_deck_measures_first_and_hurried_deck_streams_at_once(tmp_path: Path, monkeypatch):
+    """A preload with time to spare gets a static gain; a deck someone waits for must not."""
+    song = tmp_path / "song.wav"
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", str(song))
+    assert await proc.wait() == 0
+    # Stand-in for yt-dlp: half the song, a pause, then the rest
+    fake = tmp_path / "yt-dlp"
+    fake.write_text(
+        # Like real yt-dlp on HLS, it drops a fragment file in its working directory
+        f"#!{sys.executable}\nimport sys, time\nopen('--Frag1.part', 'x').close()\nd = open({str(song)!r}, 'rb').read()\no = sys.stdout.buffer\n"
+        "o.write(d[:len(d) // 2]); o.flush(); time.sleep(1.5); o.write(d[len(d) // 2:])\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+    async def load(name: str, patient: bool, hurry_after: float | None = None) -> tuple[AudioDeck, float]:
+        monkeypatch.setattr(engine_mod.settings, "audio_cache_dir", str(tmp_path / name))
+        deck = AudioDeck(_item(), patient=patient)
+        if hurry_after is not None:
+            asyncio.get_running_loop().call_later(hurry_after, deck.hurry)
+        began = asyncio.get_running_loop().time()
+        await deck.start()
+        took = asyncio.get_running_loop().time() - began
+        assert await deck.wait_ready(timeout=5.0)
+        return deck, took
+
+    patient, _ = await load("a", patient=True)
+    assert patient._static_gain_db is not None
+    urgent, took = await load("b", patient=False)
+    assert urgent._static_gain_db is None and took < 1.0
+    hurried, took = await load("c", patient=True, hurry_after=0.4)
+    assert hurried._static_gain_db is None and took < 1.3
+    # Nothing downloaded before the switch may be lost: all ~3 s of audio still comes through
+    for deck in (patient, urgent, hurried):
+        await asyncio.wait_for(deck._reader_task, timeout=5.0)
+        assert deck.frames_enqueued >= 145
+        await deck.close()
+        assert deck._work_dir is not None and not Path(deck._work_dir.name).exists()

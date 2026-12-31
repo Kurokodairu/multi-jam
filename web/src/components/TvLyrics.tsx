@@ -219,27 +219,41 @@ export function TvLyrics({
     };
   }, [isSynced, isPlain, wordSync, isPlaying, durationSec, lyrics]);
 
-  // Update scroll target whenever the active line changes (including scrolling back to 0 when activeIdx < 0)
+  // Update scroll target whenever the active line changes OR container resizes (e.g. fullscreen toggle)
   useEffect(() => {
     if (!isSynced) return;
-    if (activeIdx < 0) {
-      targetScrollRef.current = 0;
+    const recompute = () => {
+      if (activeIdx < 0) {
+        targetScrollRef.current = 0;
+        wakeLoopRef.current?.();
+        return;
+      }
+      const container = containerRef.current;
+      const el = lineRefs.current[activeIdx];
+      if (!container || !el) return;
+      const target = el.offsetTop - container.clientHeight * 0.38 + el.clientHeight / 2;
+      targetScrollRef.current = Math.max(0, target);
       wakeLoopRef.current?.();
-      return;
-    }
+    };
+    recompute();
     const container = containerRef.current;
-    const el = lineRefs.current[activeIdx];
-    if (!container || !el) return;
-    const target = el.offsetTop - container.clientHeight * 0.38 + el.clientHeight / 2;
-    targetScrollRef.current = Math.max(0, target);
-    wakeLoopRef.current?.();
+    const ro =
+      typeof ResizeObserver !== "undefined" && container
+        ? new ResizeObserver(() => recompute())
+        : null;
+    if (ro && container) ro.observe(container);
+    window.addEventListener("resize", recompute);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", recompute);
+    };
   }, [activeIdx, isSynced]);
 
   return (
     <div className="relative flex flex-col min-w-0">
       <div
         ref={containerRef}
-        className="relative h-64 sm:h-72 lg:h-[26rem] xl:h-[30rem] max-h-[48vh] overflow-y-auto overflow-x-hidden no-scrollbar pl-2 pr-5 py-20 space-y-5 lg:space-y-6"
+        className="relative h-56 sm:h-64 lg:h-[22rem] xl:h-[26rem] max-h-[42vh] overflow-y-auto overflow-x-hidden no-scrollbar pl-2 pr-5 py-16 space-y-4 lg:space-y-5"
         style={{
           maskImage: "linear-gradient(180deg, transparent 0%, black 18%, black 78%, transparent 100%)",
           WebkitMaskImage: "linear-gradient(180deg, transparent 0%, black 18%, black 78%, transparent 100%)",

@@ -1,8 +1,48 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator
+
+
+def clean_text(val: Any, default: str = "", max_len: int = 300) -> str:
+    """Safely coerce & truncate external provider text to fit Track schema bounds."""
+    if not isinstance(val, str):
+        val = str(val) if val is not None else ""
+    s = val.strip()
+    if not s:
+        s = default
+    return s[:max_len]
+
+
+def clean_duration(val: Any) -> int:
+    """Safely coerce & clamp external provider durations to [0, 86400]."""
+    try:
+        d = int(round(float(val or 0)))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(86400, d))
+
+
+def clean_url(val: Any, max_len: int = 1024) -> str | None:
+    """Normalize protocol-relative URLs and drop non-http(s)/non-spotify-art URLs."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    if s.startswith("//"):
+        s = "https:" + s
+    if not s.startswith(("https://", "http://", "/api/spotify/art/")):
+        return None
+    if len(s) > max_len:
+        return None
+    if s.startswith(("http://", "https://")):
+        parsed = urlparse(s)
+        if not parsed.hostname:
+            return None
+    return s
 
 
 class TrackSource(str, Enum):
@@ -57,6 +97,7 @@ class FallbackPlaylistState(BaseModel):
     source: TrackSource
     total_tracks: int
     shuffle: bool = True
+    mode: Literal["playlist", "vibe"] = "playlist"
     next_track: Track | None = None
 
 
